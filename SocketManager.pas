@@ -1,165 +1,117 @@
+{ ---------------------------------------------------------------------------
+  SocketManager
+
+  Forked from Drover's SocketManager.pas.  Drover records a socket when it is
+  created; an injected payload starts after the process is already running, so
+  the type is looked up lazily with getsockopt(SO_TYPE) on the first datagram.
+
+  The class only remembers "this socket already got the first datagram"
+  treatment.  Everything is guarded by a critical section and the caller side
+  has a very small stack frame.
+  --------------------------------------------------------------------------- }
+
 unit SocketManager;
+
+{$mode delphi}{$H+}
 
 interface
 
 uses
-  System.SysUtils,
-  Winapi.Windows,
-  WinSock,
-  SyncObjs;
+  Windows, PhoenixNet;
+
+const
+  MAX_TRACKED_SOCKETS = 4096;
 
 type
   TSocketManagerItem = record
-    sock: TSocket;
-    isTcp: boolean;
-    isUdp: boolean;
-    hasSent: boolean;
-    fakeHttpProxyFlag: boolean;
-    createdAt: int64;
+    Sock: TDroverSocket;
+    SockType: Integer;          { 0 = unknown, 1 = stream, 2 = datagram }
+    FirstDone: Boolean;
   end;
 
   TSocketManager = class
   private
-    items: array of TSocketManagerItem;
-    criticalSection: TCriticalSection;
+    FItems: array of TSocketManagerItem;
+    FLock: CRITICAL_SECTION;
 
-    function FindIndexBySock(sock: TSocket): integer;
-    procedure DeleteByIndex(index: integer);
-    procedure CollectGarbage;
+    function FindIndex(Sock: TDroverSocket): Integer;
+    function SockType(Sock: TDroverSocket): Integer;
   public
-    procedure Add(sock: TSocket; sockType, sockProtocol: integer);
-    function IsFirstSend(sock: TSocket; var item: TSocketManagerItem): boolean;
-    procedure SetFakeHttpProxyFlag(sock: TSocket);
-    function ResetFakeHttpProxyFlag(sock: TSocket): boolean;
-
     constructor Create;
     destructor Destroy; override;
+
+    { Returns True exactly once for the first datagram sent on a socket. }
+    function MarkFirstDatagram(Sock: TDroverSocket): Boolean;
   end;
 
 implementation
 
 constructor TSocketManager.Create;
 begin
-  criticalSection := TCriticalSection.Create;
+  inherited Create;
+  InitializeCriticalSection(FLock);
+  SetLength(FItems, 0);
 end;
 
 destructor TSocketManager.Destroy;
 begin
-  criticalSection.Free;
+  DeleteCriticalSection(FLock);
+  inherited Destroy;
 end;
 
-function TSocketManager.FindIndexBySock(sock: TSocket): integer;
+function TSocketManager.FindIndex(Sock: TDroverSocket): Integer;
 var
-  i: integer;
+  I: Integer;
 begin
-  for i := 0 to High(items) do
-  begin
-    if items[i].sock = sock then
-      exit(i);
-  end;
-  result := -1;
+  for I := 0 to High(FItems) do
+    if FItems[I].Sock = Sock then
+      Exit(I);
+  Result := -1;
 end;
 
-procedure TSocketManager.DeleteByIndex(index: integer);
+function TSocketManager.SockType(Sock: TDroverSocket): Integer;
 var
-  lastIndex: integer;
+  T, L: Integer;
 begin
-  lastIndex := High(items);
-  if index < lastIndex then
-    items[index] := items[lastIndex];
-  SetLength(items, lastIndex);
+  Result := 0;
+  if not Assigned(RealGetSockOpt) then
+    Exit;
+  T := 0;
+  L := SizeOf(T);
+  if RealGetSockOpt(Sock, SOL_SOCKET, SO_TYPE, PAnsiChar(@T), @L) <> 0 then
+    Exit;
+  if T = SOCK_DGRAM then
+    Result := 2
+  else
+    Result := 1;
 end;
 
-procedure TSocketManager.CollectGarbage;
+function TSocketManager.MarkFirstDatagram(Sock: TDroverSocket): Boolean;
 var
-  i: integer;
-  tick: int64;
+  I: Integer;
 begin
-  tick := GetTickCount64 - 30000;
-  for i := High(items) downto 0 do
-  begin
-    if items[i].createdAt < tick then
-    begin
-      self.DeleteByIndex(i);
-    end;
-  end;
-end;
-
-procedure TSocketManager.Add(sock: TSocket; sockType, sockProtocol: integer);
-var
-  item: TSocketManagerItem;
-  i: integer;
-begin
-  item.sock := sock;
-  item.isTcp := (sockType = SOCK_STREAM) and ((sockProtocol = IPPROTO_TCP) or (sockProtocol = 0));
-  item.isUdp := (sockType = SOCK_DGRAM) and ((sockProtocol = IPPROTO_UDP) or (sockProtocol = 0));
-  item.hasSent := false;
-  item.fakeHttpProxyFlag := false;
-  item.createdAt := GetTickCount64;
-
-  criticalSection.Enter;
+  Result := False;
+  EnterCriticalSection(FLock);
   try
-    CollectGarbage;
-
-    i := FindIndexBySock(sock);
-    if i = -1 then
+    I := FindIndex(Sock);
+    if I < 0 then
     begin
-      i := Length(items);
-      SetLength(items, i + 1);
+      if Length(FItems) >= MAX_TRACKED_SOCKETS then
+        Exit;
+      SetLength(FItems, Length(FItems) + 1);
+      I := High(FItems);
+      FItems[I].Sock := Sock;
+      FItems[I].SockType := SockType(Sock);
+      FItems[I].FirstDone := False;
     end;
 
-    items[i] := item;
+    if (FItems[I].SockType = 2) and (not FItems[I].FirstDone) then
+    begin
+      FItems[I].FirstDone := True;
+      Result := True;
+    end;
   finally
-    criticalSection.Leave;
-  end;
-end;
-
-function TSocketManager.IsFirstSend(sock: TSocket; var item: TSocketManagerItem): boolean;
-var
-  i: integer;
-begin
-  criticalSection.Enter;
-  try
-    i := FindIndexBySock(sock);
-    if (i = -1) or items[i].hasSent then
-      exit(false);
-
-    items[i].hasSent := true;
-    item := items[i];
-    result := true;
-  finally
-    criticalSection.Leave;
-  end;
-end;
-
-procedure TSocketManager.SetFakeHttpProxyFlag(sock: TSocket);
-var
-  i: integer;
-begin
-  criticalSection.Enter;
-  try
-    i := FindIndexBySock(sock);
-    if i >= 0 then
-      items[i].fakeHttpProxyFlag := true;
-  finally
-    criticalSection.Leave;
-  end;
-end;
-
-function TSocketManager.ResetFakeHttpProxyFlag(sock: TSocket): boolean;
-var
-  i: integer;
-begin
-  criticalSection.Enter;
-  try
-    i := FindIndexBySock(sock);
-    if (i = -1) or (not items[i].fakeHttpProxyFlag) then
-      exit(false);
-
-    items[i].fakeHttpProxyFlag := false;
-    result := true;
-  finally
-    criticalSection.Leave;
+    LeaveCriticalSection(FLock);
   end;
 end;
 

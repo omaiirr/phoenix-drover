@@ -1,0 +1,148 @@
+object frmMain: TfrmMain
+  Left = 0
+  Top = 0
+  BorderIcons = [biSystemMenu, biMinimize]
+  BorderStyle = bsSingle
+  Caption = 'Discord Drover Phoenix'
+  ClientHeight = 260
+  ClientWidth = 260
+  Color = clBtnFace
+  Font.Charset = DEFAULT_CHARSET
+  Font.Color = clWindowText
+  Font.Height = -12
+  Font.Name = 'Segoe UI'
+  Font.Style = []
+  Menu = MainMenu
+  Position = poScreenCenter
+  OnCreate = FormCreate
+  OnShow = FormShow
+  PixelsPerInch = 96
+  TextHeight = 15
+  object lHost: TLabel
+    Left = 10
+    Top = 46
+    Width = 62
+    Height = 15
+    Caption = 'Host name:'
+  end
+  object lPort: TLabel
+    Left = 10
+    Top = 81
+    Width = 70
+    Height = 15
+    Caption = 'Port number:'
+  end
+  object lLogin: TLabel
+    Left = 10
+    Top = 151
+    Width = 35
+    Height = 15
+    Caption = 'Login:'
+  end
+  object lPassword: TLabel
+    Left = 10
+    Top = 186
+    Width = 56
+    Height = 15
+    Caption = 'Password:'
+  end
+  object pType: TPanel
+    Left = 5
+    Top = 9
+    Width = 250
+    Height = 30
+    BevelOuter = bvNone
+    TabOrder = 0
+    object rbHttp: TRadioButton
+      Left = 5
+      Top = 5
+      Width = 57
+      Height = 20
+      Caption = 'HTTP'
+      TabOrder = 0
+      OnClick = rbHttpClick
+    end
+    object rbSocks: TRadioButton
+      Left = 70
+      Top = 5
+      Width = 75
+      Height = 20
+      Caption = 'SOCKS5'
+      TabOrder = 1
+      OnClick = rbSocksClick
+    end
+    object rbDirect: TRadioButton
+      Left = 149
+      Top = 5
+      Width = 96
+      Height = 20
+      Caption = 'Direct'
+      TabOrder = 2
+      OnClick = rbDirectClick
+    end
+  end
+  object btnInstall: TButton
+    Left = 10
+    Top = 225
+    Width = 115
+    Height = 25
+    Caption = 'Install'
+    TabOrder = 6
+    OnClick = btnInstallClick
+  end
+  object btnUninstall: TButton
+    Left = 135
+    Top = 225
+    Width = 115
+    Height = 25
+    Caption = 'Uninstall'
+    TabOrder = 7
+    OnClick = btnUninstallClick
+  end
+  object eHost: TEdit
+    Left = 90
+    Top = 45
+    Width = 160
+    Height = 23
+    TabOrder = 1
+  end
+  object ePort: TEdit
+    Left = 90
+    Top = 80
+    Width = 70
+    Height = 23
+    NumbersOnly = True
+    TabOrder = 2
+  end
+  object cbAuth: TCheckBox
+    Left = 10
+    Top = 115
+    Width = 142
+    Height = 20
+    Caption = 'Authentication'
+    TabOrder = 3
+    OnClick = cbAuthClick
+  end
+  object eLogin: TEdit
+    Left = 90
+    Top = 150
+    Width = 160
+    Height = 23
+    TabOrder = 4
+  end
+  object ePassword: TEdit
+    Left = 90
+    Top = 185
+    Width = 160
+    Height = 23
+    TabOrder = 5
+  end
+  object MainMenu: TMainMenu
+    Left = 208
+    Top = 78
+    object miAbout: TMenuItem
+      Caption = 'View on GitHub'
+      OnClick = miAboutClick
+    end
+  end
+end

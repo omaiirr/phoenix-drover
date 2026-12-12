@@ -1,140 +1,214 @@
+{ ---------------------------------------------------------------------------
+  Options
+
+  Forked from Drover's Options.pas.  The regex based parser is replaced with a
+  small hand written one so that the unit builds with Free Pascal / Lazarus
+  without pulling in a regular expression package.
+
+  The proxy string keeps the same syntax as Drover:
+
+      host:port
+      http://host:port
+      http://user:password@host:port
+      socks5://host:port
+      socks5://user:password@host:port
+  --------------------------------------------------------------------------- }
+
 unit Options;
+
+{$mode delphi}{$H+}
 
 interface
 
 uses
-  System.SysUtils,
-  System.IniFiles,
-  System.RegularExpressions;
+  Windows, SysUtils, PhoenixPaths;
 
 const
-  DLL_FILENAME = 'version.dll';
+  DLL_FILENAME = 'drover.dll';
   OPTIONS_FILENAME = 'drover.ini';
   PACKET_FILENAME = 'drover-packet.bin';
+  LAUNCHER_FILENAME = 'drover-launcher.exe';
+  INSTALL_FOLDER_NAME = 'DroverPhoenix';
 
 type
+  TStringArray = array of string;
+
   TDroverOptions = record
     proxy: string;
   end;
 
   TProxyValue = record
-    isSpecified: boolean;
+    isSpecified: Boolean;
     prot: string;
     login: string;
     password: string;
     host: string;
-    port: integer;
-    isHttp: boolean;
-    isSocks5: boolean;
-    isAuth: boolean;
+    port: Integer;
+    isHttp: Boolean;
+    isSocks5: Boolean;
+    isAuth: Boolean;
 
     procedure ParseFromString(url: string);
     function FormatToHttpEnv: string;
     function FormatToChromeProxy: string;
+    function FormatToUrl(includeAuth: Boolean = True): string;
   end;
 
 function LoadOptions(filename: string): TDroverOptions;
-function SaveOptions(filename: string; opt: TDroverOptions): boolean;
-function GetExtraFilenames(const dir: string; forUninstall: boolean): TArray<string>;
+function SaveOptions(filename: string; opt: TDroverOptions): Boolean;
+function GetExtraFilenames(const dir: string; forUninstall: Boolean): TStringArray;
 
 implementation
 
 procedure TProxyValue.ParseFromString(url: string);
 var
-  match: TMatch;
+  LText, LProto, LRest, LUserInfo, LHost, LLogin, LPassword: string;
+  P, Q, C, LPort: Integer;
 begin
-  isSpecified := false;
+  isSpecified := False;
   prot := '';
   login := '';
   password := '';
   host := '';
   port := 0;
-  isHttp := false;
-  isSocks5 := false;
-  isAuth := false;
+  isHttp := False;
+  isSocks5 := False;
+  isAuth := False;
 
-  match := TRegEx.match(Trim(url), '\A(?:([a-z\d]+)://)?(?:(.+):(.+)@)?(.+):(\d+)\z', [roIgnoreCase]);
-  if not match.Success then
-    exit;
+  LText := Trim(url);
+  if LText = '' then
+    Exit;
+  if (LText = 'direct') or SameText(LText, 'none') then
+    Exit;
 
-  isSpecified := true;
+  P := Pos('://', LText);
+  if P > 0 then
+  begin
+    LProto := LowerCase(Trim(Copy(LText, 1, P - 1)));
+    LRest := Trim(Copy(LText, P + 3, MaxInt));
+  end
+  else
+  begin
+    LProto := '';
+    LRest := LText;
+  end;
 
-  prot := LowerCase(Trim(match.Groups[1].Value));
-  if (prot = '') or (prot = 'https') then
-    prot := 'http';
+  if (LProto = '') or (LProto = 'https') then
+    LProto := 'http';
+  if (LProto <> 'http') and (LProto <> 'socks5') then
+    Exit;
 
-  login := Trim(match.Groups[2].Value);
-  password := Trim(match.Groups[3].Value);
+  LUserInfo := '';
+  Q := LastDelimiter('@', LRest);
+  if Q > 0 then
+  begin
+    LUserInfo := Copy(LRest, 1, Q - 1);
+    LRest := Copy(LRest, Q + 1, MaxInt);
+  end;
 
-  host := Trim(match.Groups[4].Value);
-  port := StrToIntDef(match.Groups[5].Value, 0);
+  P := LastDelimiter(':', LRest);
+  if P <= 0 then
+    Exit;
+  LHost := Trim(Copy(LRest, 1, P - 1));
+  if not TryStrToInt(Trim(Copy(LRest, P + 1, MaxInt)), LPort) then
+    Exit;
+  if (LHost = '') or (LPort < 1) or (LPort > 65535) then
+    Exit;
 
-  isHttp := (prot = 'http');
-  isSocks5 := (prot = 'socks5');
-  isAuth := (login <> '') and (password <> '');
+  LLogin := '';
+  LPassword := '';
+  if LUserInfo <> '' then
+  begin
+    C := Pos(':', LUserInfo);
+    if C > 0 then
+    begin
+      LLogin := Trim(Copy(LUserInfo, 1, C - 1));
+      LPassword := Trim(Copy(LUserInfo, C + 1, MaxInt));
+    end
+    else
+      LLogin := Trim(LUserInfo);
+  end;
+
+  isSpecified := True;
+  prot := LProto;
+  login := LLogin;
+  password := LPassword;
+  host := LHost;
+  port := LPort;
+  isHttp := (LProto = 'http');
+  isSocks5 := (LProto = 'socks5');
+  isAuth := (LLogin <> '') and (LPassword <> '');
 end;
 
 function TProxyValue.FormatToHttpEnv: string;
 begin
   if not isSpecified then
-    exit('');
-
-  result := 'http://';
+    Exit('');
+  Result := 'http://';
   if isAuth then
-    result := result + login + ':' + password + '@';
-  result := result + host + ':' + IntToStr(port);
+    Result := Result + login + ':' + password + '@';
+  Result := Result + host + ':' + IntToStr(port);
 end;
 
 function TProxyValue.FormatToChromeProxy: string;
 begin
   if isSpecified then
-    result := Format('%s://%s:%d', [prot, host, port])
+    Result := Format('%s://%s:%d', [prot, host, port])
   else
-    result := '';
+    Result := '';
+end;
+
+function TProxyValue.FormatToUrl(includeAuth: Boolean): string;
+begin
+  if not isSpecified then
+    Exit('');
+  Result := prot + '://';
+  if includeAuth and isAuth then
+    Result := Result + login + ':' + password + '@';
+  Result := Result + host + ':' + IntToStr(port);
 end;
 
 function LoadOptions(filename: string): TDroverOptions;
-var
-  f: TIniFile;
 begin
-  result := Default (TDroverOptions);
+  Result := Default(TDroverOptions);
+  { TStringArray / string values are UTF-8 throughout this project. }
+  Result.proxy := string(WToUTF8(GetIniProxyW(UTF8ToW(RawByteString(filename)))));
+end;
 
+function SaveOptions(filename: string; opt: TDroverOptions): Boolean;
+var
+  Text: UnicodeString;
+  H: THandle;
+  Data: RawByteString;
+  Written: DWORD;
+begin
+  Result := False;
+  Text := '[drover]'#13#10'proxy = ' + TrimW(UTF8ToW(RawByteString(opt.proxy))) +
+    #13#10;
+  Data := WToUTF8(Text);
+  H := CreateFileW(PW(UTF8ToW(RawByteString(filename))), GENERIC_WRITE,
+    FILE_SHARE_READ, nil, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, 0);
+  if H = INVALID_HANDLE_VALUE then
+    Exit;
   try
-    f := TIniFile.Create(filename);
-    try
-      with f do
-      begin
-        result.proxy := ReadString('drover', 'proxy', '');
-      end;
-    finally
-      f.Free;
+    if Length(Data) > 0 then
+    begin
+      Written := 0;
+      if not WriteFile(H, Data[1], Length(Data), Written, nil) then
+        Exit;
+      if Written <> DWORD(Length(Data)) then
+        Exit;
     end;
-  except
+    Result := True;
+  finally
+    CloseHandle(H);
   end;
 end;
 
-function GetExtraFilenames(const dir: string; forUninstall: boolean): TArray<string>;
+function GetExtraFilenames(const dir: string; forUninstall: Boolean): TStringArray;
 begin
-  result := [PACKET_FILENAME];
-end;
-
-function SaveOptions(filename: string; opt: TDroverOptions): boolean;
-var
-  f: TextFile;
-begin
-  try
-    AssignFile(f, filename);
-    try
-      Rewrite(f);
-      WriteLn(f, '[drover]');
-      WriteLn(f, Trim('proxy = ' + opt.proxy));
-    finally
-      CloseFile(f);
-    end;
-    result := true;
-  except
-    result := false;
-  end;
+  SetLength(Result, 1);
+  Result[0] := PACKET_FILENAME;
 end;
 
 end.

@@ -1,33 +1,44 @@
+{ ---------------------------------------------------------------------------
+  Main
+
+  Installer window.  Same layout as Drover's installer, but installs the
+  Phoenix payload into %LOCALAPPDATA%\DroverPhoenix and retargets the Sunbird
+  shortcuts instead of copying a version.dll into Discord's app folder.
+  --------------------------------------------------------------------------- }
+
 unit Main;
+
+{$mode delphi}{$H+}
 
 interface
 
 uses
-  Winapi.Windows, Winapi.Messages, System.SysUtils, System.Variants, System.Classes, Vcl.Graphics,
-  Vcl.Controls, Vcl.Forms, Vcl.Dialogs, Vcl.StdCtrls, Vcl.ExtCtrls, System.Win.Registry, System.RegularExpressions,
-  System.IOUtils, Options, TlHelp32, Vcl.Menus, ShellApi, DiscordFolders;
+  Windows, SysUtils, Classes, Controls, Forms, Dialogs, StdCtrls, ExtCtrls,
+  Menus, Graphics, LCLIntf, LCLType,
+  Options, DiscordFolders, PhoenixPaths, PhoenixProcess, PhoenixInstall;
+
+const
+  ABOUT_URL = 'https://github.com/omaiirr/phoenix-drover';
 
 type
-  TVersion = array [0 .. 3] of integer;
-
   TfrmMain = class(TForm)
     pType: TPanel;
     rbHttp: TRadioButton;
     rbSocks: TRadioButton;
+    rbDirect: TRadioButton;
     btnInstall: TButton;
     btnUninstall: TButton;
     eHost: TEdit;
     ePort: TEdit;
     lHost: TLabel;
     lPort: TLabel;
-    MainMenu: TMainMenu;
-    miAbout: TMenuItem;
     cbAuth: TCheckBox;
     eLogin: TEdit;
     ePassword: TEdit;
     lLogin: TLabel;
     lPassword: TLabel;
-    rbDirect: TRadioButton;
+    MainMenu: TMainMenu;
+    miAbout: TMenuItem;
     procedure FormCreate(Sender: TObject);
     procedure FormShow(Sender: TObject);
     procedure btnInstallClick(Sender: TObject);
@@ -38,20 +49,14 @@ type
     procedure rbHttpClick(Sender: TObject);
     procedure rbSocksClick(Sender: TObject);
   private
-    currentProcessDir: string;
-    messageCaption: PChar;
+    FSourceDir: UnicodeString;
 
-    function FindMostSuitableOptionsPath: string;
-    procedure FindDiscordBaseDirs(list: TStringList);
-    procedure FindDiscordDirs(list: TStringList);
-    function GetNewestDiscordDir(list: TStringList): string;
-    function IsDiscordRunning: boolean;
-    function ShowDiscordRunningMessage: boolean;
+    function FindMostSuitableOptionsPath: UnicodeString;
+    function ValidateAndPrepareProxySettings(out Proxy: string): Boolean;
+    function AskClosePhoenix: Boolean;
     procedure ProcessProxyTypeRadioButtonValue;
     procedure ProcessAuthCheckBoxValue;
-    function ValidateAndPrepareProxySettings(var url: string): boolean;
   public
-    { Public declarations }
   end;
 
 var
@@ -59,187 +64,181 @@ var
 
 implementation
 
-{$R *.dfm}
+{$R *.lfm}
+
+const
+  MB_TITLE = 'Discord Drover Phoenix';
+
+function U(const S: string): UnicodeString;
+begin
+  Result := UTF8ToW(RawByteString(S));
+end;
+
+function S8(const Text: UnicodeString): string;
+begin
+  Result := string(WToUTF8(Text));
+end;
+
+procedure InfoBox(const Text: UnicodeString);
+begin
+  MessageBoxW(0, PW(Text), PW(MB_TITLE), MB_OK or MB_ICONINFORMATION);
+end;
+
+procedure ErrorBox(const Text: UnicodeString);
+begin
+  MessageBoxW(0, PW(Text), PW(MB_TITLE), MB_OK or MB_ICONERROR);
+end;
+
+function QuestionBox(const Text: UnicodeString): Boolean;
+begin
+  Result := MessageBoxW(0, PW(Text), PW(MB_TITLE),
+    MB_YESNO or MB_ICONQUESTION) = IDYES;
+end;
 
 procedure TfrmMain.FormCreate(Sender: TObject);
 var
-  optPath: string;
-  opt: TDroverOptions;
-  proxyValue: TProxyValue;
+  OptPath: UnicodeString;
+  Opt: TDroverOptions;
+  ProxyValue: TProxyValue;
 begin
-  messageCaption := PChar(Application.Title);
-  currentProcessDir := IncludeTrailingPathDelimiter(ExtractFilePath(ParamStr(0)));
+  FSourceDir := DirOfW(ModuleFileNameW(0));
 
-  optPath := FindMostSuitableOptionsPath;
-
-  if optPath <> '' then
-  begin
-    opt := LoadOptions(optPath);
-  end
+  OptPath := FindMostSuitableOptionsPath;
+  if OptPath <> '' then
+    Opt := LoadOptions(S8(OptPath))
   else
   begin
-    opt := Default (TDroverOptions);
-    opt.proxy := '';
+    Opt := Default(TDroverOptions);
+    Opt.proxy := '';
   end;
 
-  proxyValue.ParseFromString(opt.proxy);
+  ProxyValue.ParseFromString(Opt.proxy);
 
-  rbHttp.Checked := proxyValue.isHttp;
-  rbSocks.Checked := proxyValue.isSocks5;
-  rbDirect.Checked := not proxyValue.isSpecified;
+  rbHttp.Checked := ProxyValue.isHttp;
+  rbSocks.Checked := ProxyValue.isSocks5;
+  rbDirect.Checked := not ProxyValue.isSpecified;
 
-  eHost.Text := proxyValue.host;
-  if proxyValue.port > 0 then
-    ePort.Text := IntToStr(proxyValue.port)
+  eHost.Text := ProxyValue.host;
+  if ProxyValue.port > 0 then
+    ePort.Text := IntToStr(ProxyValue.port)
   else
     ePort.Text := '';
 
-  cbAuth.Checked := proxyValue.isAuth;
-  eLogin.Text := proxyValue.login;
-  ePassword.Text := proxyValue.password;
+  cbAuth.Checked := ProxyValue.isAuth;
+  eLogin.Text := ProxyValue.login;
+  ePassword.Text := ProxyValue.password;
 
   ProcessProxyTypeRadioButtonValue;
 end;
 
 procedure TfrmMain.FormShow(Sender: TObject);
 begin
-  self.ActiveControl := btnInstall;
+  ActiveControl := btnInstall;
 end;
 
 procedure TfrmMain.miAboutClick(Sender: TObject);
 begin
-  ShellExecute(0, 'open', 'https://github.com/hdrover/discord-drover', nil, nil, SW_SHOWNORMAL);
+  OpenURL(ABOUT_URL);
+end;
+
+function TfrmMain.FindMostSuitableOptionsPath: UnicodeString;
+var
+  Candidate, Installed: UnicodeString;
+begin
+  Installed := GetInstalledIniPath;
+  if FileExistsW(Installed) then
+    Exit(Installed);
+
+  Candidate := PathJoinW(FSourceDir, OPTIONS_FILENAME);
+  if FileExistsW(Candidate) then
+    Exit(Candidate);
+
+  Result := '';
+end;
+
+function TfrmMain.AskClosePhoenix: Boolean;
+var
+  Info: TPhoenixInstall;
+begin
+  if not IsPhoenixRunning then
+    Exit(True);
+
+  if not QuestionBox('Discord Phoenix is running.'#13#10#13#10 +
+    'Close it and continue?') then
+    Exit(False);
+
+  if FindPhoenixInstall(Info) then
+    TerminatePhoenix(Info);
+  Sleep(700);
+  Result := True;
 end;
 
 procedure TfrmMain.btnInstallClick(Sender: TObject);
 var
-  dirs, errors: TStringList;
-  dir, dllPath, filename, srcPath, dstPath, s: string;
-  TaskDialog: TTaskDialog;
-  opt: TDroverOptions;
-  extraFilenames: TArray<string>;
+  Opt: TDroverOptions;
+  ErrText: UnicodeString;
+  DllPath, LauncherPath, IniPath: UnicodeString;
+  PhoenixInfo: TPhoenixInstall;
 begin
-  dllPath := currentProcessDir + DLL_FILENAME;
-  if not FileExists(dllPath) then
+  DllPath := PathJoinW(FSourceDir, DLL_FILENAME);
+  if not FileExistsW(DllPath) then
   begin
-    Application.MessageBox(PChar(Format('The file ''%s'' is missing.', [DLL_FILENAME])), messageCaption, MB_ICONERROR);
-    exit;
+    ErrorBox('The file ''' + DLL_FILENAME + ''' is missing.');
+    Exit;
   end;
 
-  if not ValidateAndPrepareProxySettings(opt.proxy) then
-    exit;
-
-  if ShowDiscordRunningMessage then
-    exit;
-
-  dirs := TStringList.Create;
-  errors := TStringList.Create;
-  try
-    FindDiscordDirs(dirs);
-    if dirs.Count = 0 then
-    begin
-      Application.MessageBox('The Discord folder was not found.', messageCaption, MB_ICONERROR);
-      exit;
-    end;
-
-    s := currentProcessDir + OPTIONS_FILENAME;
-    if not SaveOptions(s, opt) then
-      errors.Add(s);
-
-    extraFilenames := GetExtraFilenames(currentProcessDir, false);
-
-    for dir in dirs do
-    begin
-      s := dir + OPTIONS_FILENAME;
-      if not SaveOptions(s, opt) then
-        errors.Add(s);
-
-      s := dir + DLL_FILENAME;
-      if not SameText(dllPath, s) and not CopyFile(PChar(dllPath), PChar(s), false) then
-        errors.Add(s);
-
-      for filename in extraFilenames do
-      begin
-        srcPath := currentProcessDir + filename;
-        dstPath := dir + filename;
-        if FileExists(srcPath) and not SameText(srcPath, dstPath) and not CopyFile(PChar(srcPath), PChar(dstPath), false)
-        then
-          errors.Add(dstPath);
-      end;
-    end;
-
-    if errors.Count > 0 then
-    begin
-      TaskDialog := TTaskDialog.Create(nil);
-      try
-        TaskDialog.Caption := messageCaption;
-        TaskDialog.Title := 'Installation error';
-        TaskDialog.Text := 'Some files could not be written.';
-        TaskDialog.ExpandedText := Trim(errors.Text);
-        TaskDialog.CommonButtons := [tcbClose];
-        TaskDialog.Flags := [tfExpandFooterArea];
-        TaskDialog.MainIcon := tdiError;
-        TaskDialog.Execute;
-      finally
-        TaskDialog.Free;
-      end;
-    end
-    else
-    begin
-      Application.MessageBox('Installation complete!', messageCaption, MB_ICONINFORMATION);
-    end;
-  finally
-    dirs.Free;
-    errors.Free;
+  LauncherPath := PathJoinW(FSourceDir, LAUNCHER_FILENAME);
+  if not FileExistsW(LauncherPath) then
+  begin
+    ErrorBox('The file ''' + LAUNCHER_FILENAME + ''' is missing.');
+    Exit;
   end;
+
+  if not ValidateAndPrepareProxySettings(Opt.proxy) then
+    Exit;
+
+  { Same check as Drover's "The Discord folder was not found." }
+  if not FindPhoenixInstall(PhoenixInfo) then
+  begin
+    ErrorBox('The Discord Phoenix folder was not found.');
+    Exit;
+  end;
+
+  if not AskClosePhoenix then
+    Exit;
+
+  { Remember the selection next to the installer as well, like Drover does.
+    Failing here (read-only folder, for example) is not fatal: the copy that
+    matters is written to the install directory. }
+  IniPath := PathJoinW(FSourceDir, OPTIONS_FILENAME);
+  SaveOptions(S8(IniPath), Opt);
+
+  if not InstallDroverPhoenix(FSourceDir, Opt, ErrText) then
+  begin
+    ErrorBox(ErrText);
+    Exit;
+  end;
+
+  InfoBox('Installation complete!'#13#10#13#10 +
+    'Discord Phoenix now starts through Discord Drover Phoenix: the normal ' +
+    'Phoenix shortcuts point at the launcher. If you had no shortcut, run ' +
+    '%LOCALAPPDATA%\DroverPhoenix\' + LAUNCHER_FILENAME + ' instead.');
 end;
 
 procedure TfrmMain.btnUninstallClick(Sender: TObject);
 var
-  dirs, errors: TStringList;
-  dir, filename, s: string;
-  TaskDialog: TTaskDialog;
+  ErrText: UnicodeString;
 begin
-  if ShowDiscordRunningMessage then
-    exit;
+  if not AskClosePhoenix then
+    Exit;
 
-  dirs := TStringList.Create;
-  errors := TStringList.Create;
-  try
-    FindDiscordDirs(dirs);
-    for dir in dirs do
-      for filename in [OPTIONS_FILENAME, DLL_FILENAME] + GetExtraFilenames(dir, true) do
-      begin
-        s := dir + filename;
-        if FileExists(s) and (not DeleteFile(s)) then
-          errors.Add(s);
-      end;
-
-    if errors.Count > 0 then
-    begin
-      TaskDialog := TTaskDialog.Create(nil);
-      try
-        TaskDialog.Caption := messageCaption;
-        TaskDialog.Title := 'Uninstallation error';
-        TaskDialog.Text := 'Some files could not be deleted.';
-        TaskDialog.ExpandedText := Trim(errors.Text);
-        TaskDialog.CommonButtons := [tcbClose];
-        TaskDialog.Flags := [tfExpandFooterArea];
-        TaskDialog.MainIcon := tdiError;
-        TaskDialog.Execute;
-      finally
-        TaskDialog.Free;
-      end;
-    end
-    else
-    begin
-      Application.MessageBox('Uninstallation complete. All files have been successfully removed.', messageCaption,
-        MB_ICONINFORMATION);
-    end;
-  finally
-    dirs.Free;
-    errors.Free;
+  if not UninstallDroverPhoenix(ErrText) then
+  begin
+    ErrorBox(ErrText);
+    Exit;
   end;
+
+  InfoBox('Uninstallation complete. All files have been successfully removed.');
 end;
 
 procedure TfrmMain.rbHttpClick(Sender: TObject);
@@ -262,297 +261,88 @@ begin
   ProcessAuthCheckBoxValue;
 end;
 
-function TfrmMain.FindMostSuitableOptionsPath: string;
-var
-  dirs: TStringList;
-  s, dir: string;
-begin
-  dirs := TStringList.Create;
-  try
-    FindDiscordDirs(dirs);
-    dir := GetNewestDiscordDir(dirs);
-  finally
-    dirs.Free;
-  end;
-
-  if dir <> '' then
-  begin
-    s := dir + OPTIONS_FILENAME;
-    if FileExists(s) then
-      exit(s);
-  end;
-
-  s := currentProcessDir + OPTIONS_FILENAME;
-  if FileExists(s) then
-    exit(s);
-
-  result := '';
-end;
-
-procedure TfrmMain.FindDiscordBaseDirs(list: TStringList);
-var
-  reg: TRegistry;
-  match: TMatch;
-  s, app: string;
-const
-  APPS: array [0 .. 2] of string = ('Discord', 'DiscordCanary', 'DiscordPTB');
-begin
-  list.Clear;
-  list.Sorted := true;
-  list.Duplicates := dupIgnore;
-  list.CaseSensitive := false;
-
-  reg := TRegistry.Create(KEY_QUERY_VALUE);
-  try
-    reg.RootKey := HKEY_CURRENT_USER;
-
-    for app in APPS do
-    begin
-      if reg.OpenKeyReadOnly('Software\Microsoft\Windows\CurrentVersion\Uninstall\' + app) then
-      begin
-        if reg.ValueExists('InstallLocation') then
-        begin
-          s := reg.ReadString('InstallLocation');
-          if s <> '' then
-          begin
-            s := IncludeTrailingPathDelimiter(s);
-            if DirectoryExists(s) then
-              list.Add(s);
-          end;
-        end;
-        reg.CloseKey;
-      end;
-    end;
-
-    if reg.OpenKeyReadOnly('Software\Classes\Discord\shell\open\command') then
-    begin
-      if reg.ValueExists('') then
-      begin
-        s := reg.ReadString('');
-        if s <> '' then
-        begin
-          match := TRegEx.match(s, '\A"(.+\\)app-');
-          if match.Success then
-          begin
-            s := match.Groups[1].Value;
-            if DirectoryExists(s) then
-              list.Add(s);
-          end;
-        end;
-      end;
-      reg.CloseKey;
-    end;
-  finally
-    reg.Free;
-  end;
-end;
-
-procedure TfrmMain.FindDiscordDirs(list: TStringList);
-var
-  baseDirs: TStringList;
-  subfolders: TArray<string>;
-  s, subfolder, baseDir: string;
-begin
-  baseDirs := TStringList.Create;
-  try
-    FindDiscordBaseDirs(baseDirs);
-    for baseDir in baseDirs do
-    begin
-      if TDirectory.Exists(baseDir) then
-      begin
-        subfolders := TDirectory.GetDirectories(baseDir, 'app-*', TSearchOption.soTopDirectoryOnly);
-        for subfolder in subfolders do
-        begin
-          s := IncludeTrailingPathDelimiter(subfolder);
-          if DirHasDiscordExecutable(s) then
-          begin
-            list.Add(s);
-          end;
-        end;
-      end;
-    end;
-  finally
-    baseDirs.Free;
-  end;
-end;
-
-function TfrmMain.GetNewestDiscordDir(list: TStringList): string;
-var
-  i, partsLen: integer;
-  dir: string;
-  match: TMatch;
-  maxVer, curVer: TVersion;
-  parts: TArray<string>;
-begin
-  if list.Count = 0 then
-    exit('');
-
-  result := list[0];
-  maxVer := Default (TVersion);
-
-  for dir in list do
-  begin
-    match := TRegEx.match(dir, 'app-([\d.]+)');
-    if not match.Success then
-      continue;
-    parts := match.Groups[1].Value.Split(['.']);
-    partsLen := Length(parts);
-    for i := 0 to High(curVer) do
-    begin
-      if i < partsLen then
-        curVer[i] := StrToIntDef(parts[i], 0)
-      else
-        curVer[i] := 0;
-    end;
-
-    for i := 0 to High(curVer) do
-    begin
-      if curVer[i] <> maxVer[i] then
-      begin
-        if curVer[i] > maxVer[i] then
-        begin
-          maxVer := curVer;
-          result := dir;
-        end;
-        break;
-      end;
-    end;
-  end;
-end;
-
-function TfrmMain.IsDiscordRunning: boolean;
-var
-  snapshot: THandle;
-  processEntry: TProcessEntry32;
-begin
-  result := false;
-  snapshot := CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-  if snapshot = INVALID_HANDLE_VALUE then
-    exit;
-
-  try
-    processEntry.dwSize := SizeOf(processEntry);
-    if Process32First(snapshot, processEntry) then
-    begin
-      repeat
-        if IsDiscordExecutable(ExtractFileName(processEntry.szExeFile)) then
-        begin
-          result := true;
-          break;
-        end;
-      until not Process32Next(snapshot, processEntry);
-    end;
-  finally
-    CloseHandle(snapshot);
-  end;
-end;
-
-function TfrmMain.ShowDiscordRunningMessage: boolean;
-begin
-  if IsDiscordRunning then
-  begin
-    result := true;
-    Application.MessageBox('Please exit Discord before proceeding.', messageCaption, MB_ICONERROR);
-  end
-  else
-  begin
-    result := false;
-  end;
-end;
-
 procedure TfrmMain.ProcessProxyTypeRadioButtonValue;
 var
-  b: boolean;
+  B: Boolean;
 begin
-  b := not rbDirect.Checked;
-  eHost.Enabled := b;
-  lHost.Enabled := b;
-  ePort.Enabled := b;
-  lPort.Enabled := b;
-  cbAuth.Enabled := b;
+  B := not rbDirect.Checked;
+  eHost.Enabled := B;
+  lHost.Enabled := B;
+  ePort.Enabled := B;
+  lPort.Enabled := B;
+  cbAuth.Enabled := B;
 
   ProcessAuthCheckBoxValue;
 end;
 
 procedure TfrmMain.ProcessAuthCheckBoxValue;
 var
-  b: boolean;
+  B: Boolean;
 begin
-  b := cbAuth.Checked and cbAuth.Enabled;
-  eLogin.Enabled := b;
-  lLogin.Enabled := b;
-  ePassword.Enabled := b;
-  lPassword.Enabled := b;
+  B := cbAuth.Checked and cbAuth.Enabled;
+  eLogin.Enabled := B;
+  lLogin.Enabled := B;
+  ePassword.Enabled := B;
+  lPassword.Enabled := B;
 end;
 
-function TfrmMain.ValidateAndPrepareProxySettings(var url: string): boolean;
+function TfrmMain.ValidateAndPrepareProxySettings(out Proxy: string): Boolean;
 const
   PROTO_SOCKS5 = 'socks5';
 var
-  s: string;
-  isAuth: boolean;
-  proto, host, login, password: string;
-  port: integer;
+  S, Proto, HostName, Login, Password: string;
+  IsAuth: Boolean;
+  Port: Integer;
 begin
-  url := '';
+  Proxy := '';
+  Result := False;
 
   if rbDirect.Checked then
-    exit(true);
+    Exit(True);
 
-  result := false;
-
-  proto := '';
+  Proto := '';
   if rbHttp.Checked then
-    proto := 'http';
+    Proto := 'http';
   if rbSocks.Checked then
-    proto := PROTO_SOCKS5;
+    Proto := PROTO_SOCKS5;
 
-  host := Trim(eHost.Text);
-  port := StrToIntDef(Trim(ePort.Text), 0);
-  isAuth := cbAuth.Checked;
-  login := Trim(eLogin.Text);
-  password := Trim(ePassword.Text);
+  HostName := Trim(eHost.Text);
+  Port := StrToIntDef(Trim(ePort.Text), 0);
+  IsAuth := cbAuth.Checked;
+  Login := Trim(eLogin.Text);
+  Password := Trim(ePassword.Text);
 
-  if proto = '' then
+  if Proto = '' then
   begin
-    Application.MessageBox('Protocol is not specified.', messageCaption, MB_ICONERROR);
-    exit;
+    ErrorBox('Protocol is not specified.');
+    Exit;
   end;
-  if host = '' then
+  if HostName = '' then
   begin
-    Application.MessageBox('Invalid host specified.', messageCaption, MB_ICONERROR);
-    exit;
+    ErrorBox('Invalid host specified.');
+    Exit;
   end;
-  if (port < 1) or (port > 65535) then
+  if (Port < 1) or (Port > 65535) then
   begin
-    Application.MessageBox('Invalid port specified.', messageCaption, MB_ICONERROR);
-    exit;
-  end;
-
-  if isAuth then
-  begin
-    if proto = PROTO_SOCKS5 then
-    begin
-      Application.MessageBox
-        ('Authentication for SOCKS5 is not supported in the current version. Please use an unprotected proxy or switch to HTTP if authentication is required.',
-        messageCaption, MB_ICONERROR);
-      exit;
-    end;
-    if (login = '') or (password = '') then
-    begin
-      Application.MessageBox('Fill in Login and Password or uncheck Authentication.', messageCaption, MB_ICONERROR);
-      exit;
-    end;
+    ErrorBox('Invalid port specified.');
+    Exit;
   end;
 
-  s := proto + '://';
-  if isAuth then
-    s := s + login + ':' + password + '@';
-  s := s + host + ':' + IntToStr(port);
+  if IsAuth and ((Login = '') or (Password = '')) then
+  begin
+    ErrorBox('Fill in Login and Password or uncheck Authentication.');
+    Exit;
+  end;
 
-  url := s;
+  { Unlike Drover's side-loaded version.dll, Phoenix handles SOCKS5
+    authentication itself, so authenticated SOCKS5 is allowed here. }
+  S := Proto + '://';
+  if IsAuth then
+    S := S + Login + ':' + Password + '@';
+  S := S + HostName + ':' + IntToStr(Port);
 
-  result := true;
+  Proxy := S;
+  Result := True;
 end;
 
 end.

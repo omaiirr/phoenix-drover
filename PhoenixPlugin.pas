@@ -1,0 +1,613 @@
+{ ---------------------------------------------------------------------------
+  PhoenixPlugin
+
+  The injected payload.  Phoenix binaries are linked with
+  /DEPENDENTLOADFLAG:0x800 (LOAD_LIBRARY_SEARCH_SYSTEM32), so the classic
+  version.dll side-loading used by Drover cannot work.  The launcher injects
+  this DLL instead.
+
+  It reproduces Drover's UDP voice trick:
+
+    on the first outgoing 74 byte datagram of a socket:
+      send drover-packet.bin (if present)
+      send one 0x00 byte
+      send one 0x01 byte
+      Sleep(50)
+      let the real datagram go out
+
+  The TCP proxy is not handled here.  Phoenix understands Chromium's
+  --proxy-server flag natively, so the launcher simply passes it to Sunbird.
+
+  Hooks are installed by patching the ws2_32 import table of the Phoenix
+  modules.  Only modules inside the Phoenix installation are touched; patching
+  system DLLs is unnecessary and destabilises the process.
+
+  Important: the hooked send functions can run on voice threads with only a
+  few KB of stack left.  They must not log, read files or allocate big stack
+  frames.  File I/O and logging happen on the dedicated UDP worker thread.
+  --------------------------------------------------------------------------- }
+
+unit PhoenixPlugin;
+
+{$mode delphi}{$H+}
+
+interface
+
+procedure DroverAttach;
+procedure PhoenixInitialize;
+
+implementation
+
+uses
+  Windows, SysUtils, PhoenixNet, PhoenixPaths, DroverLog, Options, SocketManager;
+
+const
+  MAX_PACKET_SIZE = 1 shl 20;
+
+  TH32CS_SNAPMODULE = $00000008;
+  TH32CS_SNAPMODULE32 = $00000010;
+
+  GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS = $00000004;
+  GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT = $00000002;
+
+  IMAGE_DIRECTORY_ENTRY_IMPORT = 1;
+
+type
+  TModuleEntry32W = record
+    dwSize: DWORD;
+    th32ModuleID: DWORD;
+    th32ProcessID: DWORD;
+    GlblcntUsage: DWORD;
+    ProccntUsage: DWORD;
+    modBaseAddr: PByte;
+    modBaseSize: DWORD;
+    hModule: HMODULE;
+    szModule: array[0..255] of WideChar;
+    szExePath: array[0..MAX_PATH - 1] of WideChar;
+  end;
+
+  TImageThunkData = record
+    case Integer of
+      0: (ForwarderString: PByte);
+      1: (Function_: NativeUInt);
+      2: (Ordinal: DWORD);
+      3: (AddressOfData: PByte);
+  end;
+  PImageThunkData = ^TImageThunkData;
+
+  TImageImportDescriptor = record
+    OriginalFirstThunk: DWORD;
+    TimeDateStamp: DWORD;
+    ForwarderChain: DWORD;
+    Name: DWORD;
+    FirstThunk: DWORD;
+  end;
+  PImageImportDescriptor = ^TImageImportDescriptor;
+
+  TImageImportByName = record
+    Hint: Word;
+    Name: array[0..0] of AnsiChar;
+  end;
+  PImageImportByName = ^TImageImportByName;
+
+  TUdpRequest = record
+    Sock: TDroverSocket;
+    HasTo: Boolean;
+    ToLen: Integer;
+    ToAddr: TDroverSockAddrStorage;
+  end;
+
+function HookWSASendMsg(Sock: TDroverSocket; Msg: PDroverWSAMsg;
+  Flags: DWORD; Sent: PDWORD; Ov: PDroverWSAOverlapped;
+  Cr: Pointer): Integer; stdcall; forward;
+function HookWSASendTo(Sock: TDroverSocket; Bufs: PDroverWSABuf;
+  Count: DWORD; Sent: PDWORD; Flags: DWORD; ToAddr: PDroverSockAddr;
+  ToLen: Integer; Ov: PDroverWSAOverlapped; Cr: Pointer): Integer;
+  stdcall; forward;
+function HookWSASend(Sock: TDroverSocket; Bufs: PDroverWSABuf;
+  Count: DWORD; Sent: PDWORD; Flags: DWORD; Ov: PDroverWSAOverlapped;
+  Cr: Pointer): Integer; stdcall; forward;
+function HookSendTo(Sock: TDroverSocket; Buf: PAnsiChar;
+  Len, Flags: Integer; ToAddr: PDroverSockAddr;
+  ToLen: Integer): Integer; stdcall; forward;
+function HookSend(Sock: TDroverSocket; Buf: PAnsiChar;
+  Len, Flags: Integer): Integer; stdcall; forward;
+
+var
+  GSelf: HMODULE = 0;
+  GDllDir: UnicodeString = '';
+  GAppDir: UnicodeString = '';
+  GConfigPath: UnicodeString = '';
+  GPacketPath: UnicodeString = '';
+
+  GSockMgr: TSocketManager = nil;
+
+  GUdpReqLock: CRITICAL_SECTION;
+  GUdpRequest: THandle = 0;
+  GUdpDone: THandle = 0;
+  GUdpWorker: THandle = 0;
+  GUdpReq: TUdpRequest;
+
+function CreateToolhelp32Snapshot(dwFlags, th32ProcessID: DWORD): THandle;
+  stdcall; external 'kernel32.dll';
+function Module32FirstW(hSnapshot: THandle; var lpme: TModuleEntry32W): BOOL;
+  stdcall; external 'kernel32.dll';
+function Module32NextW(hSnapshot: THandle; var lpme: TModuleEntry32W): BOOL;
+  stdcall; external 'kernel32.dll';
+function GetModuleHandleExW(dwFlags: DWORD; lpModuleName: PWideChar;
+  var hModule: HMODULE): BOOL; stdcall; external 'kernel32.dll';
+
+function AnsiLower(C: AnsiChar): AnsiChar;
+begin
+  if (C >= 'A') and (C <= 'Z') then
+    Result := AnsiChar(Ord(C) + 32)
+  else
+    Result := C;
+end;
+
+function AnsiEqualI(A, B: PAnsiChar): Boolean;
+begin
+  while (A^ <> #0) and (B^ <> #0) do
+  begin
+    if AnsiLower(A^) <> AnsiLower(B^) then
+      Exit(False);
+    Inc(A);
+    Inc(B);
+  end;
+  Result := (A^ = #0) and (B^ = #0);
+end;
+
+{ ------------------------------------------------------------------------- }
+{ IAT patching                                                              }
+{ ------------------------------------------------------------------------- }
+
+function IatFindSlot(ModBase: HMODULE; const DllName, FuncName: AnsiString):
+  PPointer;
+var
+  Base: PByte;
+  Nt: PByte;
+  Opt, DirOff, ImpRva: DWORD;
+  Imp: PImageImportDescriptor;
+  IatBase, InttBase: PByte;
+  Ibn: PImageImportByName;
+  I: NativeUInt;
+begin
+  Result := nil;
+  if (ModBase = 0) or (ModBase = GSelf) then
+    Exit;
+
+  Base := PByte(ModBase);
+  if PWord(Base)^ <> $5A4D then               { IMAGE_DOS_SIGNATURE 'MZ' }
+    Exit;
+  Nt := Base + PLongInt(Base + $3C)^;
+  if PDWORD(Nt)^ <> $00004550 then            { IMAGE_NT_SIGNATURE }
+    Exit;
+
+  Opt := 24;                                  { optional header offset }
+  if PWord(Nt + Opt)^ = $020B then            { PE32+ }
+    DirOff := Opt + 112
+  else
+    DirOff := Opt + 96;
+
+  ImpRva := PDWORD(Nt + DirOff +
+    IMAGE_DIRECTORY_ENTRY_IMPORT * SizeOf(DWORD) * 2)^;
+  if ImpRva = 0 then
+    Exit;
+
+  Imp := PImageImportDescriptor(Base + ImpRva);
+  while Imp^.Name <> 0 do
+  begin
+    if AnsiEqualI(PAnsiChar(Base + Imp^.Name), PAnsiChar(DllName)) then
+    begin
+      { Explicit byte arithmetic: indexing a pointer-to-array is not
+        portable between Delphi and FPC. }
+      IatBase := Base + Imp^.FirstThunk;
+      if Imp^.OriginalFirstThunk <> 0 then
+        InttBase := Base + Imp^.OriginalFirstThunk
+      else
+        InttBase := IatBase;
+
+      I := 0;
+      while PPointer(IatBase + I * SizeOf(Pointer))^ <> nil do
+      begin
+        if (NativeUInt(PPointer(InttBase + I * SizeOf(Pointer))^) and
+            IMAGE_ORDINAL_FLAG64) = 0 then
+        begin
+          Ibn := PImageImportByName(Base +
+            NativeUInt(PPointer(InttBase + I * SizeOf(Pointer))^));
+          if AnsiEqualI(@Ibn^.Name[0], PAnsiChar(FuncName)) then
+            Exit(PPointer(IatBase + I * SizeOf(Pointer)));
+        end;
+        Inc(I);
+      end;
+    end;
+    Inc(Imp);
+  end;
+end;
+
+function PatchIat(ModBase: HMODULE; const DllName, FuncName: AnsiString;
+  Replacement: Pointer): Boolean;
+var
+  Slot: PPointer;
+  OldProtect, Tmp: DWORD;
+begin
+  Result := False;
+  Slot := IatFindSlot(ModBase, DllName, FuncName);
+  if Slot = nil then
+    Exit;
+  if Slot^ = Replacement then
+    Exit;
+  OldProtect := 0;
+  if not VirtualProtect(Pointer(Slot), SizeOf(Pointer), PAGE_READWRITE,
+    @OldProtect) then
+    Exit;
+  Slot^ := Replacement;
+  VirtualProtect(Pointer(Slot), SizeOf(Pointer), OldProtect, @Tmp);
+  Result := True;
+end;
+
+procedure PatchModule(ModBase: HMODULE; const ModName: UnicodeString);
+var
+  N: Integer;
+begin
+  N := 0;
+  if Assigned(RealWSASendMsg) and
+     PatchIat(ModBase, 'ws2_32.dll', 'WSASendMsg',
+       Pointer(@HookWSASendMsg)) then Inc(N);
+  if Assigned(RealWSASendTo) and
+     PatchIat(ModBase, 'ws2_32.dll', 'WSASendTo',
+       Pointer(@HookWSASendTo)) then Inc(N);
+  if Assigned(RealWSASend) and
+     PatchIat(ModBase, 'ws2_32.dll', 'WSASend',
+       Pointer(@HookWSASend)) then Inc(N);
+  if Assigned(RealSendTo) and
+     PatchIat(ModBase, 'ws2_32.dll', 'sendto',
+       Pointer(@HookSendTo)) then Inc(N);
+  if Assigned(RealSend) and
+     PatchIat(ModBase, 'ws2_32.dll', 'send',
+       Pointer(@HookSend)) then Inc(N);
+  if N > 0 then
+    LogFmt('hooked %d ws2_32 import(s) in %s',
+      [N, AnsiString(WToUTF8(ModName))]);
+end;
+
+function IsAppModule(ModBase: HMODULE): Boolean;
+var
+  Path: array[0..511] of WideChar;
+  N: DWORD;
+begin
+  if GAppDir = '' then
+    Exit(False);
+  N := GetModuleFileNameW(ModBase, @Path[0], 512);
+  Result := (N > 0) and (N < 512) and
+            StartsWithIW(BufferToW(@Path[0], N), GAppDir);
+end;
+
+procedure PatchAllModules;
+var
+  Snap: THandle;
+  Me: TModuleEntry32W;
+begin
+  Snap := CreateToolhelp32Snapshot(TH32CS_SNAPMODULE or
+    TH32CS_SNAPMODULE32, GetCurrentProcessId);
+  if Snap = INVALID_HANDLE_VALUE then
+    Exit;
+  try
+    FillChar(Me, SizeOf(Me), 0);
+    Me.dwSize := SizeOf(Me);
+    if Module32FirstW(Snap, Me) then
+      repeat
+        if Me.hModule = GSelf then
+          Continue;
+        if not IsAppModule(Me.hModule) then
+          Continue;
+        PatchModule(Me.hModule, BufferToW(@Me.szModule[0], 256));
+      until not Module32NextW(Snap, Me);
+  finally
+    CloseHandle(Snap);
+  end;
+end;
+
+function WatcherThread(Param: Pointer): DWORD; stdcall;
+var
+  Pass: Integer;
+begin
+  { Phoenix loads its voice modules during the first seconds, so poll quickly
+    at first and then slowly.  After two minutes nothing new is expected to
+    appear, but keep checking at a low rate so late modules are still caught. }
+  Pass := 0;
+  while True do
+  begin
+    PatchAllModules;
+    if Pass < 40 then
+      Sleep(50)
+    else if Pass < 160 then
+      Sleep(250)
+    else
+      Sleep(2000);
+    Inc(Pass);
+  end;
+  Result := 0;
+end;
+
+{ ------------------------------------------------------------------------- }
+{ UDP worker                                                                }
+{ ------------------------------------------------------------------------- }
+
+function UdpWorker(Param: Pointer): DWORD; stdcall;
+var
+  Req: TUdpRequest;
+  Packet: RawByteString;
+  Size: DWORD;
+  Zero, One: Byte;
+begin
+  while True do
+  begin
+    if WaitForSingleObject(GUdpRequest, INFINITE) <> WAIT_OBJECT_0 then
+      Break;
+
+    EnterCriticalSection(GUdpReqLock);
+    Req := GUdpReq;
+    LeaveCriticalSection(GUdpReqLock);
+
+    { The destination can only be replayed through sendto(); if some other
+      entry point produced it, fall back to the connected send. }
+    if Req.HasTo and (not Assigned(RealSendTo)) then
+      Req.HasTo := False;
+    if (not Req.HasTo) and (not Assigned(RealSend)) then
+    begin
+      SetEvent(GUdpDone);
+      Continue;
+    end;
+
+    Size := 0;
+    Packet := '';
+    if ReadFileBytesW(GPacketPath, MAX_PACKET_SIZE, Packet) then
+      Size := Length(Packet);
+
+    if Size > 0 then
+    begin
+      if Req.HasTo then
+        RealSendTo(Req.Sock, PAnsiChar(Pointer(Packet)), Size, 0,
+          PDroverSockAddr(@Req.ToAddr), Req.ToLen)
+      else
+        RealSend(Req.Sock, PAnsiChar(Pointer(Packet)), Size, 0);
+    end;
+
+    Zero := 0;
+    One := 1;
+    if Req.HasTo then
+    begin
+      RealSendTo(Req.Sock, PAnsiChar(@Zero), 1, 0,
+        PDroverSockAddr(@Req.ToAddr), Req.ToLen);
+      RealSendTo(Req.Sock, PAnsiChar(@One), 1, 0,
+        PDroverSockAddr(@Req.ToAddr), Req.ToLen);
+    end
+    else
+    begin
+      RealSend(Req.Sock, PAnsiChar(@Zero), 1, 0);
+      RealSend(Req.Sock, PAnsiChar(@One), 1, 0);
+    end;
+
+    LogFmt('udp: first 74-byte datagram on socket %d, sent %d byte packet + 2 bytes',
+      [Int64(Req.Sock), Size]);
+    Sleep(50);
+    SetEvent(GUdpDone);
+  end;
+  Result := 0;
+end;
+
+{ Called from the hooked send functions.  Keep the frame tiny. }
+procedure MaybeRewriteUdp(Sock: TDroverSocket;
+  ToAddr: PDroverSockAddr; ToLen: Integer);
+var
+  First: Boolean;
+begin
+  if GUdpWorker = 0 then
+    Exit;
+  First := GSockMgr.MarkFirstDatagram(Sock);
+  if not First then
+    Exit;
+
+  EnterCriticalSection(GUdpReqLock);
+  GUdpReq.Sock := Sock;
+  GUdpReq.HasTo := (ToAddr <> nil) and (ToLen > 0) and
+    (ToLen <= SizeOf(GUdpReq.ToAddr));
+  if GUdpReq.HasTo then
+  begin
+    Move(ToAddr^, GUdpReq.ToAddr, ToLen);
+    GUdpReq.ToLen := ToLen;
+  end;
+  ResetEvent(GUdpDone);
+  SetEvent(GUdpRequest);
+  LeaveCriticalSection(GUdpReqLock);
+
+  WaitForSingleObject(GUdpDone, 5000);
+end;
+
+{ ------------------------------------------------------------------------- }
+{ hooks                                                                     }
+{ ------------------------------------------------------------------------- }
+
+function HookWSASendMsg(Sock: TDroverSocket; Msg: PDroverWSAMsg;
+  Flags: DWORD; Sent: PDWORD; Ov: PDroverWSAOverlapped;
+  Cr: Pointer): Integer; stdcall;
+begin
+  if (Msg <> nil) and (Msg^.dwBufferCount = 1) and
+     (Msg^.lpBuffers <> nil) and
+     (PDroverWSABufArray(Msg^.lpBuffers)^[0].len = 74) then
+    MaybeRewriteUdp(Sock, Msg^.name, Msg^.namelen);
+  Result := RealWSASendMsg(Sock, Msg, Flags, Sent, Ov, Cr);
+end;
+
+function HookWSASendTo(Sock: TDroverSocket; Bufs: PDroverWSABuf;
+  Count: DWORD; Sent: PDWORD; Flags: DWORD; ToAddr: PDroverSockAddr;
+  ToLen: Integer; Ov: PDroverWSAOverlapped; Cr: Pointer): Integer; stdcall;
+begin
+  if (Bufs <> nil) and (Count = 1) and
+     (PDroverWSABufArray(Bufs)^[0].len = 74) then
+    MaybeRewriteUdp(Sock, ToAddr, ToLen);
+  Result := RealWSASendTo(Sock, Bufs, Count, Sent, Flags, ToAddr, ToLen,
+    Ov, Cr);
+end;
+
+function HookWSASend(Sock: TDroverSocket; Bufs: PDroverWSABuf;
+  Count: DWORD; Sent: PDWORD; Flags: DWORD; Ov: PDroverWSAOverlapped;
+  Cr: Pointer): Integer; stdcall;
+begin
+  if (Bufs <> nil) and (Count = 1) and
+     (PDroverWSABufArray(Bufs)^[0].len = 74) then
+    MaybeRewriteUdp(Sock, nil, 0);
+  Result := RealWSASend(Sock, Bufs, Count, Sent, Flags, Ov, Cr);
+end;
+
+function HookSendTo(Sock: TDroverSocket; Buf: PAnsiChar;
+  Len, Flags: Integer; ToAddr: PDroverSockAddr;
+  ToLen: Integer): Integer; stdcall;
+begin
+  if Len = 74 then
+    MaybeRewriteUdp(Sock, ToAddr, ToLen);
+  Result := RealSendTo(Sock, Buf, Len, Flags, ToAddr, ToLen);
+end;
+
+function HookSend(Sock: TDroverSocket; Buf: PAnsiChar;
+  Len, Flags: Integer): Integer; stdcall;
+begin
+  if Len = 74 then
+    MaybeRewriteUdp(Sock, nil, 0);
+  Result := RealSend(Sock, Buf, Len, Flags);
+end;
+
+{ ------------------------------------------------------------------------- }
+{ configuration                                                             }
+{ ------------------------------------------------------------------------- }
+
+procedure PickConfigPath;
+var
+  Candidate, ExePath: UnicodeString;
+begin
+  GConfigPath := '';
+  Candidate := PathJoinW(GDllDir, OPTIONS_FILENAME);
+  if FileExistsW(Candidate) then
+    GConfigPath := Candidate
+  else
+  begin
+    ExePath := ModuleFileNameW(0);
+    Candidate := PathJoinW(DirOfW(ExePath), OPTIONS_FILENAME);
+    if FileExistsW(Candidate) then
+      GConfigPath := Candidate;
+  end;
+
+  if GConfigPath <> '' then
+    GPacketPath := PathJoinW(DirOfW(GConfigPath), PACKET_FILENAME)
+  else
+    GPacketPath := PathJoinW(GDllDir, PACKET_FILENAME);
+end;
+
+procedure ApplyProxyEnv;
+var
+  Proxy, Url: UnicodeString;
+begin
+  Proxy := '';
+  if GConfigPath <> '' then
+    Proxy := GetIniProxyW(GConfigPath);
+  if not LooksLikeProxyW(Proxy) then
+  begin
+    LogFmt('proxy: direct mode', []);
+    Exit;
+  end;
+
+  Url := Proxy;
+  if Pos('://', Url) = 0 then
+    Url := 'http://' + Url;
+
+  SetEnvironmentVariableW(PW('HTTP_PROXY'), PW(Url));
+  SetEnvironmentVariableW(PW('HTTPS_PROXY'), PW(Url));
+  SetEnvironmentVariableW(PW('ALL_PROXY'), PW(Url));
+  SetEnvironmentVariableW(PW('http_proxy'), PW(Url));
+  SetEnvironmentVariableW(PW('https_proxy'), PW(Url));
+  SetEnvironmentVariableW(PW('all_proxy'), PW(Url));
+
+  LogFmt('proxy: %s', [AnsiString(WToUTF8(MaskCredentialsW(Url)))]);
+end;
+
+{ ------------------------------------------------------------------------- }
+{ start                                                                     }
+{ ------------------------------------------------------------------------- }
+
+procedure PhoenixInitialize;
+var
+  SelfPath, ExePath: UnicodeString;
+  TID: DWORD;
+begin
+  IsMultiThread := True;
+
+  GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS or
+    GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+    LPCWSTR(@PhoenixInitialize), GSelf);
+  DisableThreadLibraryCalls(GSelf);
+
+  SelfPath := ModuleFileNameW(GSelf);
+  GDllDir := DirOfW(SelfPath);
+  LogInit(PathJoinW(GDllDir, 'drover.log'));
+  LogFmt('--- drover.dll loaded in pid %d ---', [GetCurrentProcessId]);
+
+  ResolveRealFunctions;
+
+  ExePath := ModuleFileNameW(0);
+  GAppDir := AddSlashW(DirOfW(ExePath));
+
+  InitializeCriticalSection(GUdpReqLock);
+  GSockMgr := TSocketManager.Create;
+
+  PickConfigPath;
+  ApplyProxyEnv;
+
+  GUdpRequest := CreateEventW(nil, False, False, nil);
+  GUdpDone := CreateEventW(nil, False, False, nil);
+  if (GUdpRequest <> 0) and (GUdpDone <> 0) then
+  begin
+    GUdpWorker := CreateThread(nil, 256 * 1024, @UdpWorker, nil, 0, TID);
+    if GUdpWorker = 0 then
+      LogFmt('udp worker thread failed (%d)', [GetLastError]);
+  end;
+
+  PatchAllModules;
+  CreateThread(nil, 0, @WatcherThread, nil, 0, TID);
+
+  LogFmt('initialisation complete', []);
+end;
+
+{ ------------------------------------------------------------------------- }
+{ library entry point                                                        }
+{ ------------------------------------------------------------------------- }
+
+var
+  GAttached: LongInt = 0;
+
+function AttachThread(Param: Pointer): DWORD; stdcall;
+begin
+  try
+    PhoenixInitialize;
+  except
+    { Never let an exception escape into the loader. }
+  end;
+  Result := 0;
+end;
+
+procedure DroverAttach;
+var
+  TID: DWORD;
+  H: THandle;
+begin
+  { LoadLibraryW only starts this thread; the hooks are installed there, so
+    nothing but thread creation happens under the loader lock. }
+  if InterlockedExchange(GAttached, 1) <> 0 then
+    Exit;
+  IsMultiThread := True;
+  H := CreateThread(nil, 256 * 1024, @AttachThread, nil, 0, TID);
+  if H <> 0 then
+    CloseHandle(H);
+end;
+
+end.
