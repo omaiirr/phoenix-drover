@@ -79,6 +79,27 @@ begin
   Result := string(WToUTF8(Text));
 end;
 
+{ Percent-encode proxy userinfo (login/password) so values containing
+  '@', ':', '%', '/' etc. survive being embedded in a proxy URL. }
+function UrlEncodeUserInfo(const S: string): string;
+var
+  I: Integer;
+  B: Byte;
+begin
+  Result := '';
+  for I := 1 to Length(S) do
+  begin
+    B := Byte(S[I]);
+    if ((B >= Byte('0')) and (B <= Byte('9'))) or
+       ((B >= Byte('A')) and (B <= Byte('Z'))) or
+       ((B >= Byte('a')) and (B <= Byte('z'))) or
+       (S[I] = '-') or (S[I] = '_') or (S[I] = '.') or (S[I] = '~') then
+      Result := Result + S[I]
+    else
+      Result := Result + '%' + IntToHex(B, 2);
+  end;
+end;
+
 procedure InfoBox(const Text: UnicodeString);
 begin
   MessageBoxW(0, PW(Text), PW(MB_TITLE), MB_OK or MB_ICONINFORMATION);
@@ -338,7 +359,7 @@ begin
     authentication itself, so authenticated SOCKS5 is allowed here. }
   S := Proto + '://';
   if IsAuth then
-    S := S + Login + ':' + Password + '@';
+    S := S + UrlEncodeUserInfo(Login) + ':' + UrlEncodeUserInfo(Password) + '@';
   S := S + HostName + ':' + IntToStr(Port);
 
   Proxy := S;

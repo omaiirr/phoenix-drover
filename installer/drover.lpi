@@ -63,4 +63,19 @@
       </Options>
     </Linking>
   </CompilerOptions>
+  <VersionInfo>
+    <ProjectVersion Value="1.0.0.0"/>
+    <CompanyName Value="omaiirr"/>
+    <FileDescription Value="Phoenix Drover installer"/>
+    <ProductName Value="Phoenix Drover"/>
+    <ProductVersion Value="1.0.0.0"/>
+    <LegalCopyright Value="Copyright (c) 2026 omaiirr"/>
+    <Platforms Value="Windows"/>
+    <ExeType Value="Win64"/>
+    <AutoIncBuild Value="False"/>
+    <MajorVersionNr Value="1"/>
+    <MinorVersionNr Value="0"/>
+    <BuildNr Value="0"/>
+    <RevisionNr Value="0"/>
+  </VersionInfo>
 </CONFIG>

@@ -76,4 +76,4 @@ The red PD application icons are `drover.ico` (launcher, repository root) and `i
 
 ## Credits
 
-Original Discord Drover by [hdrover](https://github.com/hdrover/discord-drover). This fork adapts it to Discord Phoenix.
+Original Discord Drover by [hdrover](https://github.com/hdrover/discord-drover). This fork adapts it to Discord Phoenix. Released under the MIT License (see `LICENSE`).

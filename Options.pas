@@ -60,6 +60,30 @@ function GetExtraFilenames(const dir: string; forUninstall: Boolean): TStringArr
 
 implementation
 
+{ Inverse of the installer's UrlEncodeUserInfo: %HH sequences in proxy
+  userinfo are decoded back to the real login/password bytes, so an ini
+  written by the installer round-trips through the installer UI. }
+function UrlDecodeUserInfo(const S: string): string;
+var
+  I, V: Integer;
+begin
+  Result := S;
+  I := 1;
+  while I <= Length(Result) do
+  begin
+    if (Result[I] = '%') and (I + 2 <= Length(Result)) then
+    begin
+      if TryStrToInt('$' + Copy(Result, I + 1, 2), V) and (V >= 0) and
+         (V <= 255) then
+      begin
+        Result[I] := AnsiChar(Byte(V));
+        Delete(Result, I + 1, 2);
+      end;
+    end;
+    Inc(I);
+  end;
+end;
+
 procedure TProxyValue.ParseFromString(url: string);
 var
   LText, LProto, LRest, LUserInfo, LHost, LLogin, LPassword: string;
@@ -122,11 +146,11 @@ begin
     C := Pos(':', LUserInfo);
     if C > 0 then
     begin
-      LLogin := Trim(Copy(LUserInfo, 1, C - 1));
-      LPassword := Trim(Copy(LUserInfo, C + 1, MaxInt));
+      LLogin := UrlDecodeUserInfo(Trim(Copy(LUserInfo, 1, C - 1)));
+      LPassword := UrlDecodeUserInfo(Trim(Copy(LUserInfo, C + 1, MaxInt)));
     end
     else
-      LLogin := Trim(LUserInfo);
+      LLogin := UrlDecodeUserInfo(Trim(LUserInfo));
   end;
 
   isSpecified := True;

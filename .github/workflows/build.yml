@@ -1,0 +1,63 @@
+name: Build
+
+on:
+  push:
+    branches: [master]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Lazarus (includes FPC)
+        shell: pwsh
+        run: winget install -e --id Lazarus.Lazarus --accept-package-agreements --accept-source-agreements --silent
+
+      - name: Build payload and launcher
+        shell: pwsh
+        run: |
+          $fpc = (Get-ChildItem C:\Lazarus\fpc -Recurse -Filter fpc.exe | Select-Object -First 1).FullName
+          $env:Path = "$(Split-Path $fpc);$env:Path"
+          New-Item -ItemType Directory -Force build-units | Out-Null
+          & $fpc -Mdelphi -Twin64 -O2 -Xs -Fu"$PWD" -FU"$PWD\build-units" -o"$PWD\dist\drover.dll" drover.dpr
+          if ($LASTEXITCODE -ne 0) { throw 'drover.dll failed to build' }
+          & $fpc -Mdelphi -Twin64 -O2 -Xs -WG -Fu"$PWD" -FU"$PWD\build-units" -o"$PWD\dist\drover-launcher.exe" drover-launcher.dpr
+          if ($LASTEXITCODE -ne 0) { throw 'drover-launcher.exe failed to build' }
+
+      - name: Build installer
+        shell: pwsh
+        run: |
+          $fpc = (Get-ChildItem C:\Lazarus\fpc -Recurse -Filter fpc.exe | Select-Object -First 1).FullName
+          $env:Path = "$(Split-Path $fpc);$env:Path"
+          & C:\Lazarus\lazbuild.exe --lazarusdir=C:\Lazarus installer\drover.lpi
+          if ($LASTEXITCODE -ne 0) { throw 'drover.exe failed to build' }
+          Copy-Item installer\drover.exe dist\drover.exe -Force
+          $strip = Join-Path (Split-Path $fpc) 'strip.exe'
+          if (Test-Path $strip) { & $strip dist\drover.exe }
+
+      - name: Package zip
+        shell: pwsh
+        run: |
+          $zip = "phoenix-drover-$env:GITHUB_REF_NAME.zip"
+          Compress-Archive -Path dist\drover.exe, dist\drover-launcher.exe, dist\drover.dll, dist\drover.ini, dist\drover-packet.bin -DestinationPath $zip -Force
+          Get-Item $zip | Select-Object Name, Length
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: phoenix-drover
+          path: phoenix-drover-*.zip
+          if-no-files-found: error
+
+      - name: Attach zip to release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: phoenix-drover-${{ github.ref_name }}.zip
