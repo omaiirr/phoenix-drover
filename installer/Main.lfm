@@ -3,7 +3,7 @@ object frmMain: TfrmMain
   Top = 0
   BorderIcons = [biSystemMenu, biMinimize]
   BorderStyle = bsSingle
-  Caption = 'Discord Drover Phoenix'
+  Caption = 'Phoenix Drover'
   ClientHeight = 260
   ClientWidth = 260
   Color = clBtnFace

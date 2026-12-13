@@ -67,7 +67,7 @@ implementation
 {$R *.lfm}
 
 const
-  MB_TITLE = 'Discord Drover Phoenix';
+  MB_TITLE = 'Phoenix Drover';
 
 function U(const S: string): UnicodeString;
 begin
@@ -220,7 +220,7 @@ begin
   end;
 
   InfoBox('Installation complete!'#13#10#13#10 +
-    'Discord Phoenix now starts through Discord Drover Phoenix: the normal ' +
+    'Discord Phoenix now starts through Phoenix Drover: the normal ' +
     'Phoenix shortcuts point at the launcher. If you had no shortcut, run ' +
     '%LOCALAPPDATA%\DroverPhoenix\' + LAUNCHER_FILENAME + ' instead.');
 end;

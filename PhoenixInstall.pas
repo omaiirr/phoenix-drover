@@ -444,7 +444,7 @@ begin
   Result := Succeeded(PF.Load(PW(FileName), STGM_READ));
 end;
 
-function RetargetShortcuts(const LauncherPath, InstallDir: UnicodeString;
+function RetargetShortcuts(const LauncherPath, InstallDir, AppDir: UnicodeString;
   Backup: TInstallBackup; out Errors: UnicodeString): Boolean;
 var
   Files: TStringArrayW;
@@ -471,10 +471,13 @@ begin
     if Failed(SL.GetPath(@TargetBuf[0], 1024, @FD, SLGP_RAWPATH)) then
       Continue;
     Target := BufferToW(@TargetBuf[0], 1024);
-    { Sunbird shortcuts, plus shortcuts that a previous install of this fork
-      already retargeted into our own folder. }
+    { Phoenix shortcuts: Sunbird shortcuts, shortcuts pointing straight at
+      the Phoenix runtime inside the app folder (that is how they look when
+      Sunbird is not involved), plus shortcuts that a previous install of
+      this fork already retargeted into our own folder. }
     if not (EqualIW(ExtractFileNameW(Target), 'sunbird.exe') or
-            EqualIW(DirOfW(Target), InstallDir)) then
+            EqualIW(DirOfW(Target), InstallDir) or
+            ((AppDir <> '') and StartsWithIW(Target, AddSlashW(AppDir)))) then
       Continue;
 
     FillChar(ArgsBuf, SizeOf(ArgsBuf), 0);
@@ -508,7 +511,7 @@ begin
     SL.SetPath(PW(LauncherPath));
     SL.SetArguments(PW(''));
     SL.SetWorkingDirectory(PW(InstallDir));
-    SL.SetDescription(PW('Discord Phoenix with Discord Drover'));
+    SL.SetDescription(PW('Discord Phoenix with Phoenix Drover'));
     if Failed(PF.Save(PW(Files[I]), True)) then
     begin
       Errors := Errors + Files[I] + #13#10;
@@ -587,6 +590,7 @@ var
   PacketSrc, PacketDst, IniPath, BackupPath: UnicodeString;
   Backup: TInstallBackup;
   Errors: UnicodeString;
+  PhoenixInfo: TPhoenixInstall;
 begin
   Result := False;
   ErrText := '';
@@ -647,7 +651,10 @@ begin
     if (Length(Backup.Shortcuts) = 0) and (not Backup.RunExisted) then
       Backup.ImportLegacyJson(PathJoinW(InstallDir, 'drover-backup.json'));
 
-    if not RetargetShortcuts(LauncherDst, InstallDir, Backup, Errors) then
+    if not FindPhoenixInstall(PhoenixInfo) then
+      PhoenixInfo.AppDir := '';
+    if not RetargetShortcuts(LauncherDst, InstallDir, PhoenixInfo.AppDir,
+      Backup, Errors) then
     begin
       Backup.Save(BackupPath);
       ErrText := 'Some shortcuts could not be updated:'#13#10 + Errors;

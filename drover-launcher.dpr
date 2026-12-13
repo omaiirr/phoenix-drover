@@ -51,7 +51,7 @@ end;
 procedure ShowUsage;
 begin
   MessageBoxW(0,
-    PW('drover-launcher.exe - Discord Drover Phoenix'#13#10#13#10 +
+    PW('drover-launcher.exe - Phoenix Drover'#13#10#13#10 +
        'Usage:'#13#10 +
        '  drover-launcher.exe [options]'#13#10#13#10 +
        'Options:'#13#10 +
@@ -67,7 +67,7 @@ begin
        'The proxy is read from drover.ini next to this program:'#13#10 +
        '  [drover]'#13#10 +
        '  proxy = socks5://user:pass@127.0.0.1:1080'),
-    PW('Discord Drover Phoenix'), MB_OK or MB_ICONINFORMATION);
+    PW('Phoenix Drover'), MB_OK or MB_ICONINFORMATION);
 end;
 
 var
@@ -140,7 +140,7 @@ begin
       'Keep drover-launcher.exe and drover.dll in the same folder.';
     LogText(ErrText);
     if not Quiet then
-      MessageBoxW(0, PW(ErrText), PW('Discord Drover Phoenix'),
+      MessageBoxW(0, PW(ErrText), PW('Phoenix Drover'),
         MB_OK or MB_ICONERROR);
     ExitCode := 1;
     Exit;
@@ -163,7 +163,7 @@ begin
   begin
     LogText(ErrText);
     if not Quiet then
-      MessageBoxW(0, PW(ErrText), PW('Discord Drover Phoenix'),
+      MessageBoxW(0, PW(ErrText), PW('Phoenix Drover'),
         MB_OK or MB_ICONERROR);
   end
   else if Rc = 0 then

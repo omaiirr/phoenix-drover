@@ -1,12 +1,12 @@
-# Discord Drover Phoenix (Proxy Settings for Discord Phoenix)
+# Phoenix Drover (Proxy Settings for Discord Phoenix)
 
-Discord Drover Phoenix is a program that forces the Discord Phoenix application for Windows to use a specified proxy server (HTTP or SOCKS5) for TCP connections (chat, updates). This may be necessary because the Discord Phoenix application lacks proxy settings, and the global system proxy is also not used by it.
+Phoenix Drover is a program that forces the Discord Phoenix application for Windows to use a specified proxy server (HTTP or SOCKS5) for TCP connections (chat, updates). This may be necessary because the Discord Phoenix application lacks proxy settings, and the global system proxy is also not used by it.
 
 Additionally, the program slightly modifies Discord Phoenix's outgoing UDP traffic, which helps bypass some local restrictions on voice chats.
 
 The program works locally at the specific process level (without drivers) and does not affect the operating system globally. This approach serves as an alternative to using a global VPN (such as TUN interfaces and others).
 
-Discord Drover Phoenix is a fork of [Discord Drover](https://github.com/hdrover/discord-drover) for the new Rust-based Discord Phoenix client. The original Drover side-loads `version.dll` into Discord, which does not work with Phoenix because its executables only resolve their dependencies from the system folder (`/DEPENDENTLOADFLAG:0x800`). This fork therefore installs a small launcher that starts Phoenix through Sunbird with Chromium's `--proxy-server` flag and injects the `drover.dll` payload, which performs the same UDP manipulation as the original.
+Phoenix Drover is a fork of [Discord Drover](https://github.com/hdrover/discord-drover) for the new Rust-based Discord Phoenix client. The original Drover side-loads `version.dll` into Discord, which does not work with Phoenix because its executables only resolve their dependencies from the system folder (`/DEPENDENTLOADFLAG:0x800`). This fork therefore installs a small launcher that starts Phoenix (through Sunbird when present, or directly — Sunbird is not required) with Chromium's `--proxy-server` flag and injects the `drover.dll` payload, which performs the same UDP manipulation as the original.
 
 ## Installation
 

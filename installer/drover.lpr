@@ -9,7 +9,7 @@ uses
   Interfaces, Forms, Main;
 
 begin
-  Application.Title := 'Discord Drover Phoenix';
+  Application.Title := 'Phoenix Drover';
   Application.Scaled := True;
   Application.Initialize;
   Application.CreateForm(TfrmMain, frmMain);

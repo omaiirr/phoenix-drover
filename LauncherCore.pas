@@ -125,7 +125,7 @@ begin
       Answer := MessageBoxW(0,
         PW('Discord Phoenix is already running.'#13#10#13#10 +
            'Restart it to apply the proxy and voice settings?'),
-        PW('Discord Drover Phoenix'), MB_YESNO or MB_ICONQUESTION);
+        PW('Phoenix Drover'), MB_YESNO or MB_ICONQUESTION);
       if Answer <> IDYES then
         Exit(0);
     end;
@@ -173,29 +173,11 @@ begin
   Before := SnapshotRuntimePids;
 
   Flags := 0;
-  if (not UseSunbird) and (not NoInject) then
-    Flags := CREATE_SUSPENDED;
 
   if not Spawn(TargetExe, Args, WorkDir, Flags, PI, ErrText) then
     Exit(3);
   LogFmt('started pid %d: %s',
     [PI.dwProcessId, AnsiString(WToUTF8(TargetExe))]);
-
-  if (not UseSunbird) and (not NoInject) then
-  begin
-    if not InjectDll(PI.dwProcessId, PathJoinW(ExeDir, DLL_FILENAME), Err) then
-    begin
-      ResumeThread(PI.hThread);
-      CloseHandle(PI.hThread);
-      CloseHandle(PI.hProcess);
-      ErrText := Err;
-      Exit(4);
-    end;
-    ResumeThread(PI.hThread);
-    CloseHandle(PI.hThread);
-    CloseHandle(PI.hProcess);
-    Exit(0);
-  end;
 
   CloseHandle(PI.hThread);
   CloseHandle(PI.hProcess);
@@ -203,7 +185,10 @@ begin
   if NoInject then
     Exit(0);
 
-  { Sunbird exits after spawning the runtime; watch for the new process. }
+  { With Sunbird, watch for the runtime it spawns; started directly, the
+    watch finds the process just spawned.  Either way, injection waits for
+    startup to settle (see the runtime branch below), so no Sunbird is
+    required for the payload to be injected. }
   Deadline := GetTickCount64 + QWord(TimeoutSec) * 1000;
   MediaDeadline := 0;
   RuntimePID := 0;

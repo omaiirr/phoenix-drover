@@ -9,7 +9,7 @@
         <MainUnitHasScaledStatement Value="False"/>
       </Flags>
       <SessionStorage Value="InProjectDir"/>
-      <Title Value="Discord Drover Phoenix Installer"/>
+      <Title Value="Phoenix Drover Installer"/>
       <Icon Value="True"/>
       <UseAppBundle Value="False"/>
       <ResourceType Value="res"/>
