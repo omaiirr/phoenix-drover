@@ -74,6 +74,10 @@ The red PD application icons are `drover.ico` (launcher, repository root) and `i
 - The proxy is passed to Phoenix as `--proxy-server`, so HTTP and SOCKS5 authentication both work.
 - The installer offers to close a running Phoenix instance instead of asking you to quit it manually.
 
+## Linux
+
+[Waydrover](https://github.com/omaiirr/waydrover) is the Linux counterpart of this fork. It applies the same idea natively on Linux: a small launcher passes `--proxy-server` to the client and an `LD_PRELOAD` shim performs the same UDP manipulation before the first datagram of each voice socket. It supports Discord Phoenix (standalone and via Sunbird), Electron Discord, and experimentally Vesktop/Equibop-style clients, with per-client installation from a GUI or CLI. See the Waydrover repository for installation (AppImage, .deb/.rpm, Arch and source builds) and details.
+
 ## Credits
 
 Original Discord Drover by [hdrover](https://github.com/hdrover/discord-drover). This fork adapts it to Discord Phoenix. Released under the MIT License (see `LICENSE`).
