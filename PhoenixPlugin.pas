@@ -39,10 +39,11 @@ procedure PhoenixInitialize;
 implementation
 
 uses
-  Windows, SysUtils, PhoenixNet, PhoenixPaths, DroverLog, Options, SocketManager;
+  Windows, SysUtils, PhoenixNet, PhoenixPaths, DroverLog, Options;
 
 const
   MAX_PACKET_SIZE = 1 shl 20;
+  MAX_VOICE_SOCKETS = 4096;
 
   TH32CS_SNAPMODULE = $00000008;
   TH32CS_SNAPMODULE32 = $00000010;
@@ -120,13 +121,14 @@ var
   GConfigPath: UnicodeString = '';
   GPacketPath: UnicodeString = '';
 
-  GSockMgr: TSocketManager = nil;
-
   GUdpReqLock: CRITICAL_SECTION;
+  GUdpFlightLock: CRITICAL_SECTION;
   GUdpRequest: THandle = 0;
   GUdpDone: THandle = 0;
   GUdpWorker: THandle = 0;
   GUdpReq: TUdpRequest;
+  GVoiceSockets: array[0..MAX_VOICE_SOCKETS - 1] of TDroverSocket;
+  GVoiceSocketCount: Integer = 0;
 
 function CreateToolhelp32Snapshot(dwFlags, th32ProcessID: DWORD): THandle;
   stdcall; external 'kernel32.dll';
@@ -308,28 +310,6 @@ begin
   end;
 end;
 
-function WatcherThread(Param: Pointer): DWORD; stdcall;
-var
-  Pass: Integer;
-begin
-  { Phoenix loads its voice modules during the first seconds, so poll quickly
-    at first and then slowly.  After two minutes nothing new is expected to
-    appear, but keep checking at a low rate so late modules are still caught. }
-  Pass := 0;
-  while True do
-  begin
-    PatchAllModules;
-    if Pass < 40 then
-      Sleep(50)
-    else if Pass < 160 then
-      Sleep(250)
-    else
-      Sleep(2000);
-    Inc(Pass);
-  end;
-  Result := 0;
-end;
-
 { ------------------------------------------------------------------------- }
 { UDP worker                                                                }
 { ------------------------------------------------------------------------- }
@@ -340,6 +320,8 @@ var
   Packet: RawByteString;
   Size: DWORD;
   Zero, One: Byte;
+  SockType, SockTypeLen, I: Integer;
+  Seen: Boolean;
 begin
   while True do
   begin
@@ -349,6 +331,34 @@ begin
     EnterCriticalSection(GUdpReqLock);
     Req := GUdpReq;
     LeaveCriticalSection(GUdpReqLock);
+
+    { Winsock inspection and socket tracking stay on this worker.  Phoenix's
+      media send threads can have very little stack, so the hooks only queue
+      a fixed-size request and wait. }
+    SockType := 0;
+    SockTypeLen := SizeOf(SockType);
+    if (not Assigned(RealGetSockOpt)) or
+       (RealGetSockOpt(Req.Sock, SOL_SOCKET, SO_TYPE,
+         PAnsiChar(@SockType), @SockTypeLen) <> 0) or
+       (SockType <> SOCK_DGRAM) then
+    begin
+      SetEvent(GUdpDone);
+      Continue;
+    end;
+    Seen := False;
+    for I := 0 to GVoiceSocketCount - 1 do
+      if GVoiceSockets[I] = Req.Sock then
+      begin
+        Seen := True;
+        Break;
+      end;
+    if Seen or (GVoiceSocketCount >= MAX_VOICE_SOCKETS) then
+    begin
+      SetEvent(GUdpDone);
+      Continue;
+    end;
+    GVoiceSockets[GVoiceSocketCount] := Req.Sock;
+    Inc(GVoiceSocketCount);
 
     { The destination can only be replayed through sendto(); if some other
       entry point produced it, fall back to the connected send. }
@@ -400,29 +410,34 @@ end;
 { Called from the hooked send functions.  Keep the frame tiny. }
 procedure MaybeRewriteUdp(Sock: TDroverSocket;
   ToAddr: PDroverSockAddr; ToLen: Integer);
-var
-  First: Boolean;
 begin
   if GUdpWorker = 0 then
     Exit;
-  First := GSockMgr.MarkFirstDatagram(Sock);
-  if not First then
-    Exit;
 
-  EnterCriticalSection(GUdpReqLock);
-  GUdpReq.Sock := Sock;
-  GUdpReq.HasTo := (ToAddr <> nil) and (ToLen > 0) and
-    (ToLen <= SizeOf(GUdpReq.ToAddr));
-  if GUdpReq.HasTo then
-  begin
-    Move(ToAddr^, GUdpReq.ToAddr, ToLen);
-    GUdpReq.ToLen := ToLen;
+  { The request and completion event are shared.  Keep ownership until this
+    request completes so concurrent voice sockets cannot replace each other's
+    destination or consume each other's completion signal. }
+  EnterCriticalSection(GUdpFlightLock);
+  try
+    EnterCriticalSection(GUdpReqLock);
+    try
+      GUdpReq.Sock := Sock;
+      GUdpReq.HasTo := (ToAddr <> nil) and (ToLen > 0) and
+        (ToLen <= SizeOf(GUdpReq.ToAddr));
+      if GUdpReq.HasTo then
+      begin
+        Move(ToAddr^, GUdpReq.ToAddr, ToLen);
+        GUdpReq.ToLen := ToLen;
+      end;
+      ResetEvent(GUdpDone);
+      SetEvent(GUdpRequest);
+    finally
+      LeaveCriticalSection(GUdpReqLock);
+    end;
+    WaitForSingleObject(GUdpDone, 5000);
+  finally
+    LeaveCriticalSection(GUdpFlightLock);
   end;
-  ResetEvent(GUdpDone);
-  SetEvent(GUdpRequest);
-  LeaveCriticalSection(GUdpReqLock);
-
-  WaitForSingleObject(GUdpDone, 5000);
 end;
 
 { ------------------------------------------------------------------------- }
@@ -558,7 +573,7 @@ begin
   GAppDir := AddSlashW(DirOfW(ExePath));
 
   InitializeCriticalSection(GUdpReqLock);
-  GSockMgr := TSocketManager.Create;
+  InitializeCriticalSection(GUdpFlightLock);
 
   PickConfigPath;
   ApplyProxyEnv;
@@ -572,8 +587,10 @@ begin
       LogFmt('udp worker thread failed (%d)', [GetLastError]);
   end;
 
+  { The media core is loaded before the launcher injects this DLL.  Repeated
+    module snapshots can race Phoenix's codec loads and unloads during voice
+    startup, leaving a stale module base for IAT inspection. }
   PatchAllModules;
-  CreateThread(nil, 0, @WatcherThread, nil, 0, TID);
 
   LogFmt('initialisation complete', []);
 end;
