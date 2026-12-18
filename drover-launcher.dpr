@@ -58,7 +58,7 @@ begin
        '  --proxy URL       Proxy (overrides drover.ini)'#13#10 +
        '  --no-proxy        Direct mode: no proxy, UDP bypass only'#13#10 +
        '  --restart         Close a running Phoenix instance first'#13#10 +
-       '  --timeout SEC     Seconds to wait for the runtime (default 30)'#13#10 +
+       '  --timeout SEC     Seconds to wait for the runtime (default 120)'#13#10 +
        '  --sunbird PATH    Use a specific Sunbird launcher'#13#10 +
        '  --exe PATH        Start a specific Phoenix executable'#13#10 +
        '  --no-inject       Only apply the proxy, skip the UDP payload'#13#10 +
@@ -84,7 +84,10 @@ begin
   ProxyOverride := '';
   Sunbird := '';
   Exe := '';
-  TimeoutSec := 30;
+  { Sunbird self-updates can take tens of seconds before the Phoenix
+    runtime is spawned; 30 s was not enough and made the first launch after
+    every Sunbird update fail while Phoenix came up uninjected. }
+  TimeoutSec := 120;
   NoProxy := False;
   NoInject := False;
   Restart := False;
@@ -117,9 +120,9 @@ begin
     else if EqualIW(Args[I], '--timeout') and (I + 1 < Argc) then
     begin
       Inc(I);
-      TimeoutSec := StrToIntDef(string(Args[I]), 30);
+      TimeoutSec := StrToIntDef(string(Args[I]), 120);
       if TimeoutSec <= 0 then
-        TimeoutSec := 30;
+        TimeoutSec := 120;
     end
     else if EqualIW(Args[I], '--sunbird') and (I + 1 < Argc) then
     begin

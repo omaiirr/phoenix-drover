@@ -24,6 +24,15 @@ function BuildProxyUrl(const Raw: UnicodeString): UnicodeString;
 
 implementation
 
+const
+  { Phoenix needs a few seconds to finish loading its modules before the
+    payload can be injected safely.  Finding the runtime must leave room for
+    this settle wait inside the discovery timeout. }
+  RuntimeSettleMs = 4000;
+  { Extra time granted once the runtime has been seen, so the settle wait
+    still fits even when Sunbird used most of the timeout to self-update. }
+  RuntimeFoundGraceMs = 10000;
+
 function BuildProxyUrl(const Raw: UnicodeString): UnicodeString;
 var
   V: UnicodeString;
@@ -217,8 +226,16 @@ begin
           RuntimeSeenPid := Procs[I].PID;
           RuntimeFoundTick := GetTickCount64;
           LogFmt('found new Phoenix runtime pid %d', [Procs[I].PID]);
+          { Sunbird can spend almost the whole timeout self-updating before
+            it spawns the runtime (observed on 2026-12-18: the runtime
+            appeared 30 s after launch, at the default deadline).  Extend
+            the deadline so the settle wait below still runs and the
+            payload is injected instead of exiting with "runtime did not
+            appear" while Phoenix starts uninjected. }
+          if Deadline < RuntimeFoundTick + RuntimeSettleMs + RuntimeFoundGraceMs then
+            Deadline := RuntimeFoundTick + RuntimeSettleMs + RuntimeFoundGraceMs;
         end;
-        if GetTickCount64 - RuntimeFoundTick >= 4000 then
+        if GetTickCount64 - RuntimeFoundTick >= RuntimeSettleMs then
         begin
           if InjectDll(Procs[I].PID, PathJoinW(ExeDir, DLL_FILENAME),
             Err) then

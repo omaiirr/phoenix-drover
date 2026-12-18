@@ -390,7 +390,7 @@ end;
 
 function ListShortcutFiles: TStringArrayW;
 var
-  Roots: array[0..2] of UnicodeString;
+  Roots: array[0..3] of UnicodeString;
   I: Integer;
 begin
   SetLength(Result, 0);
@@ -398,8 +398,12 @@ begin
   Roots[1] := PathJoinW(GetPublicW, 'Desktop');
   Roots[2] := PathJoinW(GetAppDataW,
     'Microsoft\Windows\Start Menu\Programs');
+  { Pinned taskbar shortcuts are plain .lnk files here and were previously
+    missed, so a pinned Sunbird icon kept bypassing the launcher. }
+  Roots[3] := PathJoinW(GetAppDataW,
+    'Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar');
 
-  for I := 0 to 2 do
+  for I := 0 to 3 do
   begin
     if (Roots[I] = '') or (not DirExistsW(Roots[I])) then
       Continue;
