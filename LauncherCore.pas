@@ -21,10 +21,14 @@ function RunLauncher(const ProxyUrl, SunbirdOverride, ExeOverride: UnicodeString
   out ErrText: UnicodeString): Integer;
 
 function BuildProxyUrl(const Raw: UnicodeString): UnicodeString;
+procedure WatchPhoenix(const DllPath: UnicodeString);
 
 implementation
 
 const
+  PersistentWatcherIntervalMs = 1000;
+  PersistentWatcherSettleMs = 4000;
+  PersistentWatcherRetryMs = 5000;
   { Phoenix needs a few seconds to finish loading its modules before the
     payload can be injected safely.  Finding the runtime must leave room for
     this settle wait inside the discovery timeout. }
@@ -32,6 +36,85 @@ const
   { Extra time granted once the runtime has been seen, so the settle wait
     still fits even when Sunbird used most of the timeout to self-update. }
   RuntimeFoundGraceMs = 10000;
+
+procedure WatchPhoenix(const DllPath: UnicodeString);
+var
+  Guard: THandle;
+  Procs: TProcessInfoArray;
+  PID, LastPID: DWORD;
+  RetryAt, LastSeenTick: QWord;
+  Attempted: Boolean;
+  Err: UnicodeString;
+  I, Attempts: Integer;
+begin
+  Guard := CreateMutexW(nil, True, PW('Local\PhoenixDrover-PersistentWatch'));
+  if Guard = 0 then
+    Exit;
+  try
+    if GetLastError = ERROR_ALREADY_EXISTS then
+      Exit;
+
+    LogText('persistent Phoenix watcher started');
+    PID := 0;
+    LastPID := 0;
+    RetryAt := 0;
+    LastSeenTick := 0;
+    Attempted := False;
+    Attempts := 0;
+
+    while True do
+    begin
+      PID := 0;
+      Procs := EnumProcesses;
+      for I := 0 to High(Procs) do
+        if IsPhoenixRuntimeName(Procs[I].Name) and
+           IsPhoenixPath(Procs[I].Path) then
+        begin
+          PID := Procs[I].PID;
+          Break;
+        end;
+
+      if PID <> LastPID then
+      begin
+        LastPID := PID;
+        LastSeenTick := GetTickCount64;
+        RetryAt := GetTickCount64 + PersistentWatcherSettleMs;
+        Attempted := False;
+        Attempts := 0;
+      end;
+
+      if (PID <> 0) and (not Attempted) and
+         (GetTickCount64 >= RetryAt) then
+      begin
+        if AlreadyInjected(PID, DLL_FILENAME) then
+          Attempted := True
+        else
+        begin
+          if InjectDll(PID, DllPath, Err) then
+          begin
+            Attempted := True;
+            LogFmt('persistent watcher loaded Drover in pid %d', [PID]);
+          end
+          else
+          begin
+            LogText(Err);
+            Inc(Attempts);
+            RetryAt := GetTickCount64 + PersistentWatcherRetryMs;
+          end;
+        end;
+      end;
+
+      { Keep LastSeenTick live so the loop records meaningful runtime churn.
+        PID changes and missing PIDs reset the normal retry state above. }
+      if (PID <> 0) and (GetTickCount64 - LastSeenTick > 1000) then
+        LastSeenTick := GetTickCount64;
+
+      Sleep(PersistentWatcherIntervalMs);
+    end;
+  finally
+    CloseHandle(Guard);
+  end;
+end;
 
 function BuildProxyUrl(const Raw: UnicodeString): UnicodeString;
 var

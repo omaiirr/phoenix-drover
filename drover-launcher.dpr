@@ -9,7 +9,7 @@
   Usage:
     drover-launcher.exe [--proxy URL] [--no-proxy] [--restart] [--quiet]
                         [--sunbird PATH] [--exe PATH] [--timeout SECONDS]
-                        [--no-inject] [--help]
+                        [--watch] [--no-inject] [--help]
   --------------------------------------------------------------------------- }
 
 program drover_launcher;
@@ -63,6 +63,7 @@ begin
        '  --exe PATH        Start a specific Phoenix executable'#13#10 +
        '  --no-inject       Only apply the proxy, skip the UDP payload'#13#10 +
        '  --quiet           No message boxes'#13#10 +
+       '  --watch           Stay resident and hook every Phoenix relaunch'#13#10 +
        '  --help            This text'#13#10#13#10 +
        'The proxy is read from drover.ini next to this program:'#13#10 +
        '  [drover]'#13#10 +
@@ -74,7 +75,7 @@ var
   Args: TStringArrayW;
   Argc, I, TimeoutSec, Rc: Integer;
   ExeDir, ProxyOverride, Sunbird, Exe, Proxy, ErrText: UnicodeString;
-  NoProxy, NoInject, Restart, Quiet: Boolean;
+  NoProxy, NoInject, Restart, Quiet, Watch: Boolean;
 begin
   Argc := ArgCountAndList(Args);
   ExeDir := DirOfW(ModuleFileNameW(0));
@@ -92,6 +93,7 @@ begin
   NoInject := False;
   Restart := False;
   Quiet := False;
+  Watch := False;
 
   I := 1;
   while I < Argc do
@@ -117,6 +119,8 @@ begin
       Restart := True
     else if EqualIW(Args[I], '--quiet') then
       Quiet := True
+    else if EqualIW(Args[I], '--watch') then
+      Watch := True
     else if EqualIW(Args[I], '--timeout') and (I + 1 < Argc) then
     begin
       Inc(I);
@@ -171,6 +175,12 @@ begin
   end
   else if Rc = 0 then
     LogFmt('done (rc=0)', []);
+
+  if (Rc = 0) and Watch and (not NoInject) then
+  begin
+    WatchPhoenix(PathJoinW(ExeDir, DLL_FILENAME));
+    Exit;
+  end;
 
   ExitCode := Rc;
 end.
