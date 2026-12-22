@@ -44,6 +44,7 @@ uses
 const
   MAX_PACKET_SIZE = 1 shl 20;
   MAX_VOICE_SOCKETS = 4096;
+  UDP_WORKER_WAIT_MS = 200;
 
   TH32CS_SNAPMODULE = $00000008;
   TH32CS_SNAPMODULE32 = $00000010;
@@ -126,6 +127,7 @@ var
   GUdpRequest: THandle = 0;
   GUdpDone: THandle = 0;
   GUdpWorker: THandle = 0;
+  GUdpPending: Boolean = False; { protected by GUdpFlightLock }
   GUdpReq: TUdpRequest;
   GVoiceSockets: array[0..MAX_VOICE_SOCKETS - 1] of TDroverSocket;
   GVoiceSocketCount: Integer = 0;
@@ -310,6 +312,35 @@ begin
   end;
 end;
 
+{ Patch only the late-loaded voice module. GetModuleHandleExW with flags=0
+  takes a temporary reference, preventing unload while its IAT is inspected. }
+procedure PatchLateMediaModule;
+var
+  ModuleHandle: HMODULE;
+  ModuleName: UnicodeString;
+begin
+  ModuleName := 'discord_media_core.dll';
+  ModuleHandle := 0;
+  if not GetModuleHandleExW(0, PW(ModuleName), ModuleHandle) then
+    Exit;
+  try
+    if IsAppModule(ModuleHandle) then
+      PatchModule(ModuleHandle, ModuleName);
+  finally
+    FreeLibrary(ModuleHandle);
+  end;
+end;
+
+function LateMediaWatcherThread(Param: Pointer): DWORD; stdcall;
+begin
+  while True do
+  begin
+    PatchLateMediaModule;
+    Sleep(1000);
+  end;
+  Result := 0;
+end;
+
 { ------------------------------------------------------------------------- }
 { UDP worker                                                                }
 { ------------------------------------------------------------------------- }
@@ -407,18 +438,23 @@ begin
   Result := 0;
 end;
 
-{ Called from the hooked send functions.  Keep the frame tiny. }
+{ Called from hooked send functions. Keep the frame tiny and do not hold up
+  Phoenix's voice send if another socket is already using the worker. }
 procedure MaybeRewriteUdp(Sock: TDroverSocket;
   ToAddr: PDroverSockAddr; ToLen: Integer);
 begin
-  if GUdpWorker = 0 then
+  if (GUdpWorker = 0) or (not TryEnterCriticalSection(GUdpFlightLock)) then
     Exit;
-
-  { The request and completion event are shared.  Keep ownership until this
-    request completes so concurrent voice sockets cannot replace each other's
-    destination or consume each other's completion signal. }
-  EnterCriticalSection(GUdpFlightLock);
   try
+    { If the previous caller timed out, reserve its slot until the worker has
+      signalled completion. Otherwise that signal could wake the wrong send. }
+    if GUdpPending then
+    begin
+      if WaitForSingleObject(GUdpDone, 0) <> WAIT_OBJECT_0 then
+        Exit;
+      GUdpPending := False;
+    end;
+
     EnterCriticalSection(GUdpReqLock);
     try
       GUdpReq.Sock := Sock;
@@ -429,12 +465,14 @@ begin
         Move(ToAddr^, GUdpReq.ToAddr, ToLen);
         GUdpReq.ToLen := ToLen;
       end;
-      ResetEvent(GUdpDone);
-      SetEvent(GUdpRequest);
+      GUdpPending := SetEvent(GUdpRequest);
     finally
       LeaveCriticalSection(GUdpReqLock);
     end;
-    WaitForSingleObject(GUdpDone, 5000);
+
+    if GUdpPending and
+       (WaitForSingleObject(GUdpDone, UDP_WORKER_WAIT_MS) = WAIT_OBJECT_0) then
+      GUdpPending := False;
   finally
     LeaveCriticalSection(GUdpFlightLock);
   end;
@@ -554,6 +592,7 @@ procedure PhoenixInitialize;
 var
   SelfPath, ExePath: UnicodeString;
   TID: DWORD;
+  WatcherHandle: THandle;
 begin
   IsMultiThread := True;
 
@@ -587,10 +626,15 @@ begin
       LogFmt('udp worker thread failed (%d)', [GetLastError]);
   end;
 
-  { The media core is loaded before the launcher injects this DLL.  Repeated
-    module snapshots can race Phoenix's codec loads and unloads during voice
-    startup, leaving a stale module base for IAT inspection. }
+  { Patch currently loaded app modules once, then watch only the media core
+    by name. Its handle is temporarily referenced while patching, avoiding
+    stale bases from broad module snapshots during Phoenix codec churn. }
   PatchAllModules;
+  WatcherHandle := CreateThread(nil, 0, @LateMediaWatcherThread, nil, 0, TID);
+  if WatcherHandle <> 0 then
+    CloseHandle(WatcherHandle)
+  else
+    LogFmt('late media module watcher thread failed (%d)', [GetLastError]);
 
   LogFmt('initialisation complete', []);
 end;
