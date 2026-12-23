@@ -81,6 +81,9 @@ type
     cr: Pointer): Integer; stdcall;
   Tfn_getsockopt = function(s: TDroverSocket; level, optname: Integer;
     optval: PAnsiChar; optlen: PInteger): Integer; stdcall;
+  Tfn_getsockname = function(s: TDroverSocket; name: PDroverSockAddrStorage;
+    namelen: PInteger): Integer; stdcall;
+  Tfn_closesocket = function(s: TDroverSocket): Integer; stdcall;
 
 var
   RealSend: Tfn_send = nil;
@@ -89,6 +92,8 @@ var
   RealWSASendTo: Tfn_wsasendto = nil;
   RealWSASendMsg: Tfn_wsasendmsg = nil;
   RealGetSockOpt: Tfn_getsockopt = nil;
+  RealGetSockName: Tfn_getsockname = nil;
+  RealCloseSocket: Tfn_closesocket = nil;
 
 procedure ResolveRealFunctions;
 
@@ -112,6 +117,8 @@ begin
   RealWSASendTo := Tfn_wsasendto(GetProcAddress(Ws2, 'WSASendTo'));
   RealWSASendMsg := Tfn_wsasendmsg(GetProcAddress(Ws2, 'WSASendMsg'));
   RealGetSockOpt := Tfn_getsockopt(GetProcAddress(Ws2, 'getsockopt'));
+  RealGetSockName := Tfn_getsockname(GetProcAddress(Ws2, 'getsockname'));
+  RealCloseSocket := Tfn_closesocket(GetProcAddress(Ws2, 'closesocket'));
 end;
 
 end.

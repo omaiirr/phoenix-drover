@@ -44,7 +44,8 @@ uses
 const
   MAX_PACKET_SIZE = 1 shl 20;
   MAX_VOICE_SOCKETS = 4096;
-  UDP_WORKER_WAIT_MS = 200;
+  UDP_WORKER_WAIT_MS = 2000;
+  MAX_UDP_SLOTS = 16;
 
   TH32CS_SNAPMODULE = $00000008;
   TH32CS_SNAPMODULE32 = $00000010;
@@ -99,6 +100,23 @@ type
     ToAddr: TDroverSockAddrStorage;
   end;
 
+  { A voice socket is identified by handle plus its local endpoint. Handles
+    alone are reused by Winsock, so handle-only tracking can mistake a new
+    rotated socket for an already-rewritten one. }
+  TVoiceSocket = record
+    Sock: TDroverSocket;
+    AddrLen: Integer;
+    Addr: TDroverSockAddrStorage;
+  end;
+
+  TUdpSlot = record
+    Req: TUdpRequest;
+    Done: THandle;
+    InUse: Boolean;
+    Queued: Boolean;
+    Seq: DWORD;
+  end;
+
 function HookWSASendMsg(Sock: TDroverSocket; Msg: PDroverWSAMsg;
   Flags: DWORD; Sent: PDWORD; Ov: PDroverWSAOverlapped;
   Cr: Pointer): Integer; stdcall; forward;
@@ -114,6 +132,7 @@ function HookSendTo(Sock: TDroverSocket; Buf: PAnsiChar;
   ToLen: Integer): Integer; stdcall; forward;
 function HookSend(Sock: TDroverSocket; Buf: PAnsiChar;
   Len, Flags: Integer): Integer; stdcall; forward;
+function HookCloseSocket(Sock: TDroverSocket): Integer; stdcall; forward;
 
 var
   GSelf: HMODULE = 0;
@@ -122,14 +141,13 @@ var
   GConfigPath: UnicodeString = '';
   GPacketPath: UnicodeString = '';
 
-  GUdpReqLock: CRITICAL_SECTION;
-  GUdpFlightLock: CRITICAL_SECTION;
-  GUdpRequest: THandle = 0;
-  GUdpDone: THandle = 0;
+  GUdpSlotLock: CRITICAL_SECTION;
+  GUdpSockLock: CRITICAL_SECTION;
+  GUdpQueueSem: THandle = 0;
   GUdpWorker: THandle = 0;
-  GUdpPending: Boolean = False; { protected by GUdpFlightLock }
-  GUdpReq: TUdpRequest;
-  GVoiceSockets: array[0..MAX_VOICE_SOCKETS - 1] of TDroverSocket;
+  GUdpSlots: array[0..MAX_UDP_SLOTS - 1] of TUdpSlot;
+  GUdpNextSeq: DWORD = 0;
+  GVoiceSockets: array[0..MAX_VOICE_SOCKETS - 1] of TVoiceSocket;
   GVoiceSocketCount: Integer = 0;
 
 function CreateToolhelp32Snapshot(dwFlags, th32ProcessID: DWORD): THandle;
@@ -270,6 +288,9 @@ begin
   if Assigned(RealSend) and
      PatchIat(ModBase, 'ws2_32.dll', 'send',
        Pointer(@HookSend)) then Inc(N);
+  if Assigned(RealCloseSocket) and
+     PatchIat(ModBase, 'ws2_32.dll', 'closesocket',
+       Pointer(@HookCloseSocket)) then Inc(N);
   if N > 0 then
     LogFmt('hooked %d ws2_32 import(s) in %s',
       [N, AnsiString(WToUTF8(ModName))]);
@@ -345,23 +366,71 @@ end;
 { UDP worker                                                                }
 { ------------------------------------------------------------------------- }
 
+procedure RemoveVoiceSocket(Sock: TDroverSocket);
+var
+  I, J: Integer;
+begin
+  EnterCriticalSection(GUdpSockLock);
+  try
+    I := 0;
+    while I < GVoiceSocketCount do
+    begin
+      if GVoiceSockets[I].Sock = Sock then
+      begin
+        for J := I to GVoiceSocketCount - 2 do
+          GVoiceSockets[J] := GVoiceSockets[J + 1];
+        Dec(GVoiceSocketCount);
+      end
+      else
+        Inc(I);
+    end;
+  finally
+    LeaveCriticalSection(GUdpSockLock);
+  end;
+end;
+
 function UdpWorker(Param: Pointer): DWORD; stdcall;
 var
   Req: TUdpRequest;
   Packet: RawByteString;
   Size: DWORD;
   Zero, One: Byte;
-  SockType, SockTypeLen, I: Integer;
+  SockType, SockTypeLen, I, J, SlotIndex, FoundIndex: Integer;
   Seen: Boolean;
+  BestSeq: DWORD;
+  SlotDone: THandle;
+  LocalAddr: TDroverSockAddrStorage;
+  LocalLen, CmpLen: Integer;
+  AddrMatch: Boolean;
 begin
   while True do
   begin
-    if WaitForSingleObject(GUdpRequest, INFINITE) <> WAIT_OBJECT_0 then
+    if WaitForSingleObject(GUdpQueueSem, INFINITE) <> WAIT_OBJECT_0 then
       Break;
 
-    EnterCriticalSection(GUdpReqLock);
-    Req := GUdpReq;
-    LeaveCriticalSection(GUdpReqLock);
+    SlotIndex := -1;
+    SlotDone := 0;
+    EnterCriticalSection(GUdpSlotLock);
+    try
+      BestSeq := 0;
+      for I := 0 to High(GUdpSlots) do
+        if GUdpSlots[I].Queued and
+           ((SlotIndex < 0) or (GUdpSlots[I].Seq < BestSeq)) then
+        begin
+          SlotIndex := I;
+          BestSeq := GUdpSlots[I].Seq;
+        end;
+      if SlotIndex >= 0 then
+      begin
+        GUdpSlots[SlotIndex].Queued := False;
+        Req := GUdpSlots[SlotIndex].Req;
+        SlotDone := GUdpSlots[SlotIndex].Done;
+      end;
+    finally
+      LeaveCriticalSection(GUdpSlotLock);
+    end;
+    if SlotIndex < 0 then
+      Continue;
 
     { Winsock inspection and socket tracking stay on this worker.  Phoenix's
       media send threads can have very little stack, so the hooks only queue
@@ -373,23 +442,72 @@ begin
          PAnsiChar(@SockType), @SockTypeLen) <> 0) or
        (SockType <> SOCK_DGRAM) then
     begin
-      SetEvent(GUdpDone);
+      SetEvent(SlotDone);
       Continue;
     end;
-    Seen := False;
-    for I := 0 to GVoiceSocketCount - 1 do
-      if GVoiceSockets[I] = Req.Sock then
-      begin
-        Seen := True;
-        Break;
-      end;
-    if Seen or (GVoiceSocketCount >= MAX_VOICE_SOCKETS) then
+    { Identify the socket by handle and local endpoint. A recycled handle
+      with a new local port is a new socket and must be rewritten again. }
+    FillChar(LocalAddr, SizeOf(LocalAddr), 0);
+    LocalLen := 0;
+    if Assigned(RealGetSockName) then
     begin
-      SetEvent(GUdpDone);
+      LocalLen := SizeOf(LocalAddr);
+      if RealGetSockName(Req.Sock, @LocalAddr, @LocalLen) <> 0 then
+        LocalLen := 0
+      else if LocalLen > SizeOf(LocalAddr) then
+        LocalLen := SizeOf(LocalAddr);
+    end;
+
+    Seen := False;
+    EnterCriticalSection(GUdpSockLock);
+    try
+      FoundIndex := -1;
+      for I := 0 to GVoiceSocketCount - 1 do
+        if GVoiceSockets[I].Sock = Req.Sock then
+        begin
+          FoundIndex := I;
+          if (LocalLen = 0) or (GVoiceSockets[I].AddrLen = 0) then
+            Seen := True
+          else if GVoiceSockets[I].AddrLen = LocalLen then
+          begin
+            AddrMatch := True;
+            CmpLen := LocalLen;
+            for J := 0 to CmpLen - 1 do
+              if PByte(NativeUInt(@GVoiceSockets[FoundIndex].Addr) + NativeUInt(J))^ <>
+                 PByte(NativeUInt(@LocalAddr) + NativeUInt(J))^ then
+              begin
+                AddrMatch := False;
+                Break;
+              end;
+            Seen := AddrMatch;
+          end;
+          Break;
+        end;
+
+      if not Seen then
+      begin
+        if FoundIndex >= 0 then
+        begin
+          GVoiceSockets[FoundIndex].AddrLen := LocalLen;
+          GVoiceSockets[FoundIndex].Addr := LocalAddr;
+        end
+        else if GVoiceSocketCount < MAX_VOICE_SOCKETS then
+        begin
+          GVoiceSockets[GVoiceSocketCount].Sock := Req.Sock;
+          GVoiceSockets[GVoiceSocketCount].AddrLen := LocalLen;
+          GVoiceSockets[GVoiceSocketCount].Addr := LocalAddr;
+          Inc(GVoiceSocketCount);
+        end;
+      end;
+    finally
+      LeaveCriticalSection(GUdpSockLock);
+    end;
+
+    if Seen then
+    begin
+      SetEvent(SlotDone);
       Continue;
     end;
-    GVoiceSockets[GVoiceSocketCount] := Req.Sock;
-    Inc(GVoiceSocketCount);
 
     { The destination can only be replayed through sendto(); if some other
       entry point produced it, fall back to the connected send. }
@@ -397,7 +515,7 @@ begin
       Req.HasTo := False;
     if (not Req.HasTo) and (not Assigned(RealSend)) then
     begin
-      SetEvent(GUdpDone);
+      SetEvent(SlotDone);
       Continue;
     end;
 
@@ -433,48 +551,68 @@ begin
     LogFmt('udp: first 74-byte datagram on socket %d, sent %d byte packet + 2 bytes',
       [Int64(Req.Sock), Size]);
     Sleep(50);
-    SetEvent(GUdpDone);
+    SetEvent(SlotDone);
   end;
   Result := 0;
 end;
 
-{ Called from hooked send functions. Keep the frame tiny and do not hold up
-  Phoenix's voice send if another socket is already using the worker. }
+{ Called from hooked send functions. Queue one request per caller so a busy
+  worker cannot permanently drop a socket's single first-datagram rewrite.
+  Keep the frame tiny: only slot bookkeeping happens on this thread. }
 procedure MaybeRewriteUdp(Sock: TDroverSocket;
   ToAddr: PDroverSockAddr; ToLen: Integer);
+var
+  I, SlotIndex: Integer;
+  WaitRes: DWORD;
 begin
-  if (GUdpWorker = 0) or (not TryEnterCriticalSection(GUdpFlightLock)) then
+  if GUdpWorker = 0 then
     Exit;
+
+  SlotIndex := -1;
+  EnterCriticalSection(GUdpSlotLock);
   try
-    { If the previous caller timed out, reserve its slot until the worker has
-      signalled completion. Otherwise that signal could wake the wrong send. }
-    if GUdpPending then
-    begin
-      if WaitForSingleObject(GUdpDone, 0) <> WAIT_OBJECT_0 then
-        Exit;
-      GUdpPending := False;
-    end;
-
-    EnterCriticalSection(GUdpReqLock);
-    try
-      GUdpReq.Sock := Sock;
-      GUdpReq.HasTo := (ToAddr <> nil) and (ToLen > 0) and
-        (ToLen <= SizeOf(GUdpReq.ToAddr));
-      if GUdpReq.HasTo then
+    for I := 0 to High(GUdpSlots) do
+      if not GUdpSlots[I].InUse then
       begin
-        Move(ToAddr^, GUdpReq.ToAddr, ToLen);
-        GUdpReq.ToLen := ToLen;
+        SlotIndex := I;
+        GUdpSlots[I].InUse := True;
+        GUdpSlots[I].Queued := True;
+        Inc(GUdpNextSeq);
+        GUdpSlots[I].Seq := GUdpNextSeq;
+        GUdpSlots[I].Req.Sock := Sock;
+        GUdpSlots[I].Req.HasTo := (ToAddr <> nil) and (ToLen > 0) and
+          (ToLen <= SizeOf(GUdpSlots[I].Req.ToAddr));
+        if GUdpSlots[I].Req.HasTo then
+        begin
+          Move(ToAddr^, GUdpSlots[I].Req.ToAddr, ToLen);
+          GUdpSlots[I].Req.ToLen := ToLen;
+        end
+        else
+          GUdpSlots[I].Req.ToLen := 0;
+        Break;
       end;
-      GUdpPending := SetEvent(GUdpRequest);
-    finally
-      LeaveCriticalSection(GUdpReqLock);
-    end;
-
-    if GUdpPending and
-       (WaitForSingleObject(GUdpDone, UDP_WORKER_WAIT_MS) = WAIT_OBJECT_0) then
-      GUdpPending := False;
   finally
-    LeaveCriticalSection(GUdpFlightLock);
+    LeaveCriticalSection(GUdpSlotLock);
+  end;
+
+  if SlotIndex < 0 then
+    Exit;
+
+  ReleaseSemaphore(GUdpQueueSem, 1, nil);
+  WaitRes := WaitForSingleObject(GUdpSlots[SlotIndex].Done,
+    UDP_WORKER_WAIT_MS);
+
+  EnterCriticalSection(GUdpSlotLock);
+  try
+    if WaitRes = WAIT_OBJECT_0 then
+    begin
+      GUdpSlots[SlotIndex].InUse := False;
+      GUdpSlots[SlotIndex].Queued := False;
+    end;
+    { On timeout the worker may still own the slot; leave it marked in use
+      rather than letting another caller overwrite the pending request. }
+  finally
+    LeaveCriticalSection(GUdpSlotLock);
   end;
 end;
 
@@ -529,6 +667,12 @@ begin
   if Len = 74 then
     MaybeRewriteUdp(Sock, nil, 0);
   Result := RealSend(Sock, Buf, Len, Flags);
+end;
+
+function HookCloseSocket(Sock: TDroverSocket): Integer; stdcall;
+begin
+  RemoveVoiceSocket(Sock);
+  Result := RealCloseSocket(Sock);
 end;
 
 { ------------------------------------------------------------------------- }
@@ -593,6 +737,8 @@ var
   SelfPath, ExePath: UnicodeString;
   TID: DWORD;
   WatcherHandle: THandle;
+  I: Integer;
+  QueueReady: Boolean;
 begin
   IsMultiThread := True;
 
@@ -611,15 +757,24 @@ begin
   ExePath := ModuleFileNameW(0);
   GAppDir := AddSlashW(DirOfW(ExePath));
 
-  InitializeCriticalSection(GUdpReqLock);
-  InitializeCriticalSection(GUdpFlightLock);
+  InitializeCriticalSection(GUdpSlotLock);
+  InitializeCriticalSection(GUdpSockLock);
 
   PickConfigPath;
   ApplyProxyEnv;
 
-  GUdpRequest := CreateEventW(nil, False, False, nil);
-  GUdpDone := CreateEventW(nil, False, False, nil);
-  if (GUdpRequest <> 0) and (GUdpDone <> 0) then
+  GUdpQueueSem := CreateSemaphoreW(nil, 0, MAX_UDP_SLOTS, nil);
+  QueueReady := GUdpQueueSem <> 0;
+  for I := 0 to High(GUdpSlots) do
+  begin
+    GUdpSlots[I].Done := CreateEventW(nil, False, False, nil);
+    GUdpSlots[I].InUse := False;
+    GUdpSlots[I].Queued := False;
+    GUdpSlots[I].Seq := 0;
+    if GUdpSlots[I].Done = 0 then
+      QueueReady := False;
+  end;
+  if QueueReady then
   begin
     GUdpWorker := CreateThread(nil, 256 * 1024, @UdpWorker, nil, 0, TID);
     if GUdpWorker = 0 then
